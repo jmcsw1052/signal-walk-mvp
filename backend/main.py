@@ -493,9 +493,13 @@ def map_signals(lat: float, lon: float, radius_m: float = 700, limit: int = 6):
     signals = []
     for crossing in nearby["intersections"]:
         source, directions, observed_at = get_route_signal_estimate(crossing)
+        current_remaining = [
+            value["remainingSeconds"] for value in directions.values()
+            if value.get("remainingSeconds") is not None
+        ]
         signals.append({
             **crossing,
-            "signalWaitSeconds": round(wait),
+            "signalWaitSeconds": round(min(current_remaining) if current_remaining else FALLBACK_SIGNAL_WAIT_SECONDS),
             "estimateSource": source,
             "observedAt": observed_at,
             "pedestrianSignals": directions,
@@ -592,6 +596,8 @@ def pedestrian_route(start_lat: float, start_lon: float, end_lat: float, end_lon
                 "estimatedWaitSeconds": round(wait, 1), "estimateSource": source,
                 "observedAt": observed_at, "forecastDirection": direction,
                 "forecastStatus": status, "forecastRemainingSeconds": remaining,
+                "greenMatchSpeedMps": round(progress / max(remaining - 2, 1), 2)
+                    if status == "stop-And-Remain" and remaining is not None and remaining > 2 else None,
                 "forecastMessage": message, "pedestrianSignals": directions,
             })
         distance_meters = float(properties.get("totalDistance", 0))
