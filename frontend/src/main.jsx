@@ -46,6 +46,34 @@ function formatDuration(seconds) {
   return remainder === 0 ? `${minutes}분` : `${minutes}분 ${remainder}초`;
 }
 
+function SignalBuddy({ signal, walkingSpeed }) {
+  const [elapsed, setElapsed] = useState(0);
+  useEffect(() => {
+    setElapsed(0);
+    const timer = window.setInterval(() => setElapsed((value) => value + 1), 1000);
+    return () => window.clearInterval(timer);
+  }, [signal?.intersectionId]);
+  if (!signal) return null;
+  const eta = Math.max(0, Number(signal.arrivalSeconds) || 0);
+  const remaining = Math.max(0, eta - elapsed);
+  const progress = eta > 0 ? Math.min(100, elapsed / eta * 100) : 100;
+  const pace = signal.routeProgressMeters && eta > 0 ? signal.routeProgressMeters / eta : walkingSpeed;
+  const paceHint = pace > 1.5
+    ? "이번 신호에 맞추려면 빠른 걸음이 필요해요. 서두르지 말고 다음 신호를 기다려요."
+    : signal.estimatedWaitSeconds > 0
+      ? `약 ${pace.toFixed(1)}m/s로 걸어도 도착 뒤 ${formatDuration(signal.estimatedWaitSeconds)} 정도 기다릴 수 있어요.`
+      : "지금 속도로 걸으면 도착할 즈음 보행 신호가 켜질 가능성이 있어요.";
+  return <section className="signal-buddy" aria-label="신호 도착 예측 동행 안내">
+    <div className="buddy-heading"><span className="buddy-face" aria-hidden="true">🚦</span><div><b>초롱이의 신호 산책</b><small>실제 위치 추적이 아닌 속도 미리보기예요</small></div><span className="buddy-pill">예측</span></div>
+    <div className="buddy-track" aria-label={`신호까지 ${formatDuration(remaining)} 예상`}>
+      <span className="buddy-start">출발</span><span className="buddy-road"><i style={{ left: `${progress}%` }}>🚶</i></span><span className="buddy-end">🚦</span>
+    </div>
+    <div className="buddy-arrival"><b>{signal.name || "다음 교차로"}</b><span>도착까지 {formatDuration(remaining)}</span></div>
+    <p>{paceHint}</p>
+    <small>{signal.forecastMessage || "실시간 신호와 도착 시간을 이용한 참고 예측입니다."} 방향별 횡단보도와 경로의 연결은 확인되지 않았어요.</small>
+  </section>;
+}
+
 function getTransitTypeLabel(type) {
   if (type === "BUS") return "버스";
   if (type === "SUBWAY") return "지하철";
@@ -251,7 +279,7 @@ function KakaoMapView({ center, focusPoint, start, destination, routePositions, 
   }, [loaded, start, destination, routePositions, signalMarkers]);
 
   return <div className="kakao-map-shell">
-    <div ref={containerRef} style={{ height: "400px", width: "100%" }} />
+    <div ref={containerRef} style={{ height: "100%", width: "100%" }} />
     {loadError && <div className="kakao-map-error">{loadError} 기존 지도를 사용하려면 JavaScript 키를 확인해 주세요.</div>}
   </div>;
 }
@@ -262,6 +290,7 @@ function SignalMap() {
   const [destination, setDestination] = useState(null);
   const [selecting, setSelecting] = useState("start");
   const [mode, setMode] = useState("time");
+  const [walkingSpeed, setWalkingSpeed] = useState(1.2);
   const [travelMode, setTravelMode] = useState("walking");
   const [transitRouteIndex, setTransitRouteIndex] = useState(0);
   const [routeResult, setRouteResult] = useState(null);
@@ -343,6 +372,7 @@ function SignalMap() {
       end_lat: String(destination[0]), end_lon: String(destination[1]),
     });
     if (travelMode === "walking") params.set("mode", mode);
+    if (travelMode === "walking") params.set("walking_speed_mps", String(walkingSpeed));
     const routeUrl = travelMode === "transit" ? "/api/transit-route" : "/api/route";
     setRouteResult(null);
     setTransitRouteIndex(0);
@@ -356,7 +386,7 @@ function SignalMap() {
       .catch((err) => { if (!cancelled) setRouteError(err.message); })
       .finally(() => { if (!cancelled) setRouteLoading(false); });
     return () => { cancelled = true; };
-  }, [start, destination, mode, travelMode]);
+  }, [start, destination, mode, travelMode, walkingSpeed]);
 
   function handleMapClick(latlng) {
     const point = [latlng.lat, latlng.lng];
@@ -376,9 +406,52 @@ function SignalMap() {
   const signalMarkers = [...new Map([...mapSignals, ...(chosen?.signals ?? [])].map((signal) => [signal.intersectionId, signal])).values()];
 
   return (
-    <section className="card map-card">
-      <h2>보행 경로 지도</h2>
-      <p className="muted">{selecting === "start" ? "지도를 클릭해 출발지를 선택하세요." : "지도를 클릭해 목적지를 선택하세요."}</p>
+    <section className="map-card">
+      <div className="map-canvas">
+        {useKakaoMap ? <KakaoMapView
+          center={center} focusPoint={focusPoint} start={start} destination={destination}
+          routePositions={routePositions} signalMarkers={signalMarkers}
+          onMapClick={handleMapClick} onSignals={setMapSignals}
+          onLoadError={(message) => { setMapLoadError(message); setUseKakaoMap(false); }}
+        /> : <MapContainer center={center} zoom={15} style={{ height: "100%", width: "100%" }}>
+          <TileLayer
+            attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+            url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
+          />
+          <MapClickHandler onMapClick={handleMapClick} />
+          <MapFocus point={focusPoint} />
+          <MapSignalsLoader onSignals={setMapSignals} />
+          {routePositions.length > 0 && <Polyline positions={routePositions} pathOptions={{ color: "#2563eb", weight: 6 }} />}
+          {start && <Marker position={start}><Popup>출발지</Popup></Marker>}
+          {destination && <Marker position={destination}><Popup>목적지</Popup></Marker>}
+          {signalMarkers.map((signal) => <Marker key={signal.intersectionId} position={[signal.lat, signal.lon]}>
+            <Popup>
+              <strong>{signal.name || `교차로 ${signal.intersectionId}`}</strong>
+              <br /><small>마커는 실제 신호등 기둥이 아니라 교차로 중심점입니다.</small>
+              <div className="signal-popup-grid">
+                {Object.entries(signal.pedestrianSignals ?? {}).filter(([, value]) => value.status != null || value.remainingSeconds != null).map(([direction, value]) => <div key={direction}>
+                  <span>{labels[direction] ?? direction}</span>
+                  <b>{value.status === "protected-Movement-Allowed" || value.status === "permissive-Movement-Allowed" ? "보행 가능" : value.status === "stop-And-Remain" ? "대기" : "상태 미수신"}</b>
+                  <span>{value.remainingSeconds != null ? `${formatDuration(value.remainingSeconds)} 남음` : "잔여시간 없음"}</span>
+                </div>)}
+              </div>
+              {Object.values(signal.pedestrianSignals ?? {}).every((value) => value.status == null && value.remainingSeconds == null) && <small>현재 수신 중인 보행신호가 없습니다.</small>}
+              {signal.estimateSource === "fallback" && <small>현재 신호정보를 받지 못했습니다.</small>}
+            </Popup>
+          </Marker>)}
+        </MapContainer>}
+      </div>
+      <aside className="route-panel">
+        <header className="panel-header">
+          <div className="brand-lockup">
+            <span className="brand-mark" aria-hidden="true">↗</span>
+            <span><b>Signal Walk</b><small>WALK WITH THE LIGHTS</small></span>
+          </div>
+          <span className="live-indicator"><i /> 신호 정보</span>
+          <h1>걸어서 갈 때도<br />신호까지 생각해요</h1>
+          <p>출발지와 도착지를 정하면 보행 경로와 교차로 정보를 함께 보여드려요.</p>
+        </header>
+        <div className="selection-hint"><span className="hint-dot" />{selecting === "start" ? "지도에서 출발지를 선택하세요" : "지도에서 도착지를 선택하세요"}</div>
       <form className="place-search" onSubmit={searchLocation}>
         <label htmlFor="place-search-query">장소 검색</label>
         <div className="place-search-row">
@@ -418,43 +491,22 @@ function SignalMap() {
           신호 대기 포함 예상시간
         </button>
       </div>}
-      {useKakaoMap ? <KakaoMapView
-        center={center} focusPoint={focusPoint} start={start} destination={destination}
-        routePositions={routePositions} signalMarkers={signalMarkers}
-        onMapClick={handleMapClick} onSignals={setMapSignals}
-        onLoadError={(message) => { setMapLoadError(message); setUseKakaoMap(false); }}
-      /> : <MapContainer center={center} zoom={15} style={{ height: "400px", width: "100%" }}>
-        <TileLayer
-          attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
-          url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
-        />
-        <MapClickHandler onMapClick={handleMapClick} />
-        <MapFocus point={focusPoint} />
-        <MapSignalsLoader onSignals={setMapSignals} />
-        {routePositions.length > 0 && <Polyline positions={routePositions} pathOptions={{ color: "#2563eb", weight: 6 }} />}
-        {start && <Marker position={start}><Popup>출발지</Popup></Marker>}
-        {destination && <Marker position={destination}><Popup>목적지</Popup></Marker>}
-        {signalMarkers.map((signal) => <Marker key={signal.intersectionId} position={[signal.lat, signal.lon]}>
-          <Popup>
-            <strong>{signal.name || `교차로 ${signal.intersectionId}`}</strong>
-            <br /><small>마커는 실제 신호등 기둥이 아니라 교차로 중심점입니다.</small>
-            <div className="signal-popup-grid">
-              {Object.entries(signal.pedestrianSignals ?? {}).filter(([, value]) => value.status != null || value.remainingSeconds != null).map(([direction, value]) => <div key={direction}>
-                <span>{labels[direction] ?? direction}</span>
-                <b>{value.status === "protected-Movement-Allowed" || value.status === "permissive-Movement-Allowed" ? "보행 가능" : value.status === "stop-And-Remain" ? "대기" : "상태 미수신"}</b>
-                <span>{value.remainingSeconds != null ? `${formatDuration(value.remainingSeconds)} 남음` : "잔여시간 없음"}</span>
-              </div>)}
-            </div>
-            {Object.values(signal.pedestrianSignals ?? {}).every((value) => value.status == null && value.remainingSeconds == null) && <small>현재 수신 중인 보행신호가 없습니다.</small>}
-            {signal.estimateSource === "fallback" && <small>현재 신호정보를 받지 못했습니다.</small>}
-          </Popup>
-        </Marker>)}
-      </MapContainer>}
-      {mapLoadError && <p className="route-error">카카오 지도를 불러오지 못해 기본 지도를 표시합니다. 카카오 Developers에서 JavaScript 키가 이 앱에 연결되어 있고, http://127.0.0.1:5173이 JavaScript SDK 도메인에 등록됐는지 확인해 주세요. ({mapLoadError})</p>}
-      {!KAKAO_MAP_KEY && <small className="map-key-note">카카오 지도로 바꾸려면 frontend/.env.local에 JavaScript 키를 설정하고 http://127.0.0.1:5173을 JavaScript SDK 도메인에 등록하세요.</small>}
+      {travelMode === "walking" && <div className="pace-picker" role="group" aria-label="걷는 속도">
+        <span>내 걷는 속도</span>
+        {[ [0.9, "천천히"], [1.2, "보통"], [1.5, "빠르게"] ].map(([speed, label]) => <button key={speed} className={walkingSpeed === speed ? "active" : ""} onClick={() => setWalkingSpeed(speed)}>{label}<small>{speed}m/s</small></button>)}
+      </div>}
+      {mapLoadError && <p className="route-error">카카오 지도를 불러오지 못해 기본 지도를 표시합니다. 카카오 Developers에서 JavaScript 키와 현재 서비스 도메인 등록을 확인해 주세요. ({mapLoadError})</p>}
+      {!KAKAO_MAP_KEY && <small className="map-key-note">카카오 지도를 사용하려면 Kakao Developers에서 JavaScript 키와 서비스 도메인을 설정해 주세요.</small>}
       <div className="route-selection">
-        <p>출발지: {start ? `${start[0].toFixed(5)}, ${start[1].toFixed(5)}` : "선택되지 않음"}</p>
-        <p>목적지: {destination ? `${destination[0].toFixed(5)}, ${destination[1].toFixed(5)}` : "선택되지 않음"}</p>
+        <div className={`route-endpoint ${start ? "has-value" : ""}`}>
+          <span className="endpoint-dot start-dot" />
+          <span className="endpoint-copy"><small>출발</small><b>{start ? `${start[0].toFixed(5)}, ${start[1].toFixed(5)}` : "장소를 검색하거나 지도에서 선택"}</b></span>
+        </div>
+        <div className="endpoint-connector" />
+        <div className={`route-endpoint ${destination ? "has-value" : ""}`}>
+          <span className="endpoint-dot destination-dot" />
+          <span className="endpoint-copy"><small>도착</small><b>{destination ? `${destination[0].toFixed(5)}, ${destination[1].toFixed(5)}` : "장소를 검색하거나 지도에서 선택"}</b></span>
+        </div>
         <button className="reset-button" onClick={() => { setStart(null); setDestination(null); setSelecting("start"); setRouteResult(null); }}>위치 다시 선택</button>
       </div>
       {routeLoading && <p className="route-status">선택한 출발지와 목적지의 경로를 계산하고 있습니다...</p>}
@@ -469,21 +521,16 @@ function SignalMap() {
           <span>총 예상 <b>{formatDuration(chosen.estimatedTotalSeconds)}</b></span>
         </div>
         <small>{routeResult.estimateNotice}</small>
-        <small>현재는 경로 중심선에서 35m 이내의 T-Data 교차로를 찾고, 교차로별로 8방향 중 가장 짧은 보행신호 잔여시간을 사용합니다. 실제로 건널 횡단보도를 경로와 연결하는 계산은 아직 아닙니다.</small>
+        {mode === "time" && <SignalBuddy signal={chosen.signals?.[0]} walkingSpeed={walkingSpeed} />}
         <details className="signal-estimate-details">
           <summary>신호 대기 계산 내역 ({chosen.signals?.length ?? 0}개 교차로 · 실시간 {chosen.liveSignalCount ?? 0}개)</summary>
           {(chosen.signals?.length ?? 0) === 0 ? <p>경로 35m 안에서 T-Data 교차로를 찾지 못해 신호 대기 0초로 계산했습니다.</p> : <ul>
             {chosen.signals.map((signal) => {
-              const available = Object.entries(signal.pedestrianSignals ?? {}).filter(([, value]) => Number.isFinite(value.remainingSeconds) && value.remainingSeconds <= 180);
-              const minRemaining = available.length ? Math.min(...available.map(([, value]) => value.remainingSeconds)) : null;
-              const minDirections = minRemaining == null ? [] : available
-                .filter(([, value]) => Math.abs(value.remainingSeconds - minRemaining) < 0.05)
-                .map(([direction]) => labels[direction] ?? direction);
               return <li key={signal.intersectionId}>
                 <b>{signal.name || `교차로 ${signal.intersectionId}`}</b>
-                <span>{formatDuration(signal.estimatedWaitSeconds)}</span>
+                <span>도착 후 {formatDuration(signal.estimatedWaitSeconds)}</span>
                 {signal.estimateSource === "live"
-                  ? <small>실시간 잔여값 사용 · 최솟값 방향: {minDirections.join(", ") || "정보 없음"} (경로가 실제로 건널 횡단보도와 일치하는지는 미확인)</small>
+                  ? <small>도착까지 {formatDuration(signal.arrivalSeconds)} · {signal.forecastMessage} · 예시 방향: {signal.forecastDirection ? labels[signal.forecastDirection] : "확인 불가"} (실제 횡단 방향은 미확인)</small>
                   : <small>실시간 보행신호 잔여값 미수신 · 교차로당 30초 임시값</small>}
               </li>;
             })}
@@ -509,6 +556,7 @@ function SignalMap() {
         <small>소요시간과 노선은 카카오 대중교통 경로 안내 결과입니다.</small>
         {routeResult.landingURL && <a className="transit-map-link" href={routeResult.landingURL} target="_blank" rel="noreferrer">카카오맵에서 전체 안내 보기</a>}
       </div>}
+      </aside>
     </section>
   );
 }
@@ -646,17 +694,9 @@ function LegacySignalMap() {
 
 function App() {
   return (
-    <main className="page">
+    <main className="page app-shell">
       <SignalMap />
-      <section className="hero">
-        <div className="eyebrow">REAL-TIME PEDESTRIAN SIGNAL</div>
-        <h1>Signal Walk</h1>
-        <p>
-          주소나 장소를 검색해 출발지와 목적지를 정하고,
-          교차로 이름으로 신호 위치를 찾아 보행 경로와 예상 대기시간을 확인합니다.
-        </p>
-      </section>
-      <footer>
+      <footer className="map-attribution">
         <span>Signal Walk MVP 0.2</span>
         <span>장소 검색: Kakao · 지도: {KAKAO_MAP_KEY ? "Kakao Map" : "OpenStreetMap"} · 신호 교차로: T-Data</span>
       </footer>
