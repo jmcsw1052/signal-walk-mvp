@@ -446,7 +446,13 @@ def predict_signal_wait(signals, eta_seconds, sample_age_seconds=0):
         estimates.append((wait, direction, status, remaining, message))
     if not estimates:
         return FALLBACK_SIGNAL_WAIT_SECONDS, None, None, None, "실시간 신호를 받지 못해 30초로 가정했어요"
-    return min(estimates, key=lambda entry: entry[0])
+    recognized = [
+        entry for entry in estimates
+        if entry[2] == "stop-And-Remain" or entry[2] in GREEN_SIGNAL_STATUSES
+    ]
+    if not recognized:
+        return FALLBACK_SIGNAL_WAIT_SECONDS, None, None, None, "신호 상태를 확인할 수 없어 30초로 가정했어요"
+    return min(recognized, key=lambda entry: entry[0])
 
 
 @app.get("/api/intersections/nearby")
