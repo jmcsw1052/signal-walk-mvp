@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: signal-walk
+    runtime: docker
+    plan: free
+    region: singapore
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/health
+    envVars:
+      - key: TDATA_API_KEY
+        sync: false
+      - key: KAKAO_REST_API_KEY
+        sync: false
+      - key: VITE_KAKAO_MAP_KEY
+        sync: false
