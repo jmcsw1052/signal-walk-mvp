@@ -602,6 +602,55 @@ a:focus-visible {
   scrollbar-width: thin;
 }
 
+.panel-collapse-button {
+  position: absolute;
+  z-index: 2;
+  top: 10px;
+  right: 12px;
+  display: grid;
+  width: 30px;
+  height: 30px;
+  place-items: center;
+  padding: 0;
+  border: 1px solid #e4ebf4;
+  border-radius: 10px;
+  background: #fff;
+  color: #66758b;
+  font-size: 20px;
+  line-height: 1;
+  box-shadow: 0 2px 7px rgba(31, 47, 76, 0.08);
+}
+
+.panel-collapse-button:hover {
+  border-color: #c9d7ea;
+  background: #f5f8fc;
+  color: #245fc6;
+}
+
+.route-panel.is-collapsed {
+  right: auto;
+  bottom: auto;
+  width: auto;
+  padding: 7px;
+  border-radius: 15px;
+}
+
+.route-panel.is-collapsed > :not(.panel-collapse-button) {
+  display: none;
+}
+
+.route-panel.is-collapsed .panel-collapse-button {
+  position: static;
+  width: 40px;
+  height: 40px;
+  border: 0;
+  border-radius: 11px;
+  background: linear-gradient(145deg, #347cf4, #1556d9);
+  color: white;
+  font-size: 22px;
+  box-shadow: 0 5px 14px rgba(37, 99, 235, 0.24);
+}
+
 .panel-header {
   position: relative;
   padding-bottom: 18px;
@@ -648,7 +697,7 @@ a:focus-visible {
 .live-indicator {
   position: absolute;
   top: 7px;
-  right: 0;
+  right: 48px;
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -1159,6 +1208,16 @@ a:focus-visible {
     padding: 15px 15px 14px;
     border-radius: 19px;
     box-shadow: 0 12px 36px rgba(31, 47, 76, 0.19);
+  }
+
+  .route-panel.is-collapsed {
+    right: auto;
+    left: 8px;
+  }
+
+  .route-panel:not(.is-collapsed) .panel-collapse-button {
+    top: 9px;
+    right: 10px;
   }
 
   .panel-header {

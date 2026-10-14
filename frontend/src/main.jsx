@@ -293,6 +293,7 @@ function KakaoMapView({ center, focusPoint, start, destination, routePositions, 
 
 function SignalMap() {
   const center = [37.5665, 126.9780];
+  const [panelCollapsed, setPanelCollapsed] = useState(false);
   const [start, setStart] = useState(null);
   const [destination, setDestination] = useState(null);
   const [selecting, setSelecting] = useState("start");
@@ -448,7 +449,15 @@ function SignalMap() {
           </Marker>)}
         </MapContainer>}
       </div>
-      <aside className="route-panel">
+      <aside className={`route-panel ${panelCollapsed ? "is-collapsed" : ""}`}>
+        <button
+          type="button"
+          className="panel-collapse-button"
+          aria-label={panelCollapsed ? "경로 검색 패널 펼치기" : "경로 검색 패널 접기"}
+          aria-expanded={!panelCollapsed}
+          title={panelCollapsed ? "경로 검색 열기" : "검색 패널 접기"}
+          onClick={() => setPanelCollapsed((collapsed) => !collapsed)}
+        >{panelCollapsed ? "↗" : "−"}</button>
         <header className="panel-header">
           <div className="brand-lockup">
             <span className="brand-mark" aria-hidden="true">↗</span>
