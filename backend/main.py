@@ -53,6 +53,12 @@ route_signal_cache = {}
 
 # 캐시 유지 시간: 300초(5분)
 CACHE_TTL = 300
+ROUTE_SIGNAL_CACHE_TTL = 15
+FALLBACK_SIGNAL_WAIT_SECONDS = 30
+GREEN_SIGNAL_STATUSES = {
+    "permissive-Movement-Allowed",
+    "protected-Movement-Allowed",
+}
 
 
 app.add_middleware(
@@ -93,7 +99,7 @@ def first_value(obj: Dict[str, Any], *keys: str):
 
 
 def to_seconds(value):
-    """검증된 잔여 시간만 초 단위로 변환합니다."""
+    """T-Data 잔여시간(0.1초 단위)을 초로 변환합니다."""
     if value is None or value == "":
         return None
 
@@ -109,64 +115,8 @@ def to_seconds(value):
     if numeric_value == 36001:
         return None
 
-    # T-Data 공식 단위가 0.1초임을 전제로 변환
+    # T-Data 명세의 단위는 1/10초입니다.
     return numeric_value / 10
-
-    """T-Data의 0.1초 단위 잔여시간을 초 단위로 변환합니다."""
-    if value is None or value == "":
-        return None
-
-    try:
-        numeric_value = float(value)
-    except (TypeError, ValueError):
-        return None
-
-    if not numeric_value.is_integer() or numeric_value < 0:
-        return None
-
-    # 36001은 현재 실제 잔여시간인지 확인되지 않아
-    # 임시로 계산에서 제외합니다. 공식 특수값이라는 의미는 아닙니다.
-    if numeric_value == 36001:
-        return None
-
-    return numeric_value / 10
-
-    """단위와 유효성이 검증된 잔여 시간만 반환합니다."""
-    if value is None or value == "":
-        return None
-
-    try:
-        numeric_value = float(value)
-    except (TypeError, ValueError):
-        return None
-
-    # 숫자가 아니거나 유효하지 않은 값 제외
-    if not numeric_value.is_integer() or numeric_value < 0:
-        return None
-
-    # 현재 관측된 값으로는 실제 시간인지 확인할 수 없음
-    # 공식 데이터 명세 확인 전에는 시간 계산에 사용하지 않음
-    return None
-
-    """검증되지 않은 잔여시간은 계산에 사용하지 않습니다."""
-    if value is None or value == "":
-        return None
-
-    try:
-        numeric_value = float(value)
-    except (TypeError, ValueError):
-        return None
-
-    # 현재 관측된 36001은 실제 잔여시간인지 확인되지 않았습니다.
-    if numeric_value == 36001:
-        return None
-
-    # 음수나 비정상적인 값은 일단 제외합니다.
-    if numeric_value < 0:
-        return None
-
-    # 단위가 0.1초라는 가정은 아직 검증되지 않았습니다.
-    return None
 
 
 def normalize_item(item: Dict[str, Any]) -> Dict[str, Any]:
@@ -264,27 +214,38 @@ def haversine_m(lat1, lon1, lat2, lon2):
 
 def point_to_route_distance_m(lat, lon, path_points):
     """교차로 중심점에서 위경도 경로 선분까지의 최소 근사 거리(미터)."""
+    return point_to_route_metrics(lat, lon, path_points)[0]
+
+
+def point_to_route_metrics(lat, lon, path_points):
+    """교차로 중심점의 경로 최소거리와 경로 시작점부터의 거리(미터)."""
     if not path_points:
-        return math.inf
+        return math.inf, 0.0
     longitude_scale = 111320 * math.cos(math.radians(lat))
     route_xy = [
         ((point_lon - lon) * longitude_scale, (point_lat - lat) * 110540)
         for point_lat, point_lon in path_points
     ]
     if len(route_xy) == 1:
-        return math.hypot(*route_xy[0])
+        return math.hypot(*route_xy[0]), 0.0
 
     nearest = math.inf
+    nearest_progress = 0.0
+    traveled = 0.0
     for (x1, y1), (x2, y2) in zip(route_xy, route_xy[1:]):
         dx, dy = x2 - x1, y2 - y1
-        length_squared = dx * dx + dy * dy
-        if length_squared == 0:
+        segment_length = math.hypot(dx, dy)
+        if segment_length == 0:
+            fraction = 0.0
             distance = math.hypot(x1, y1)
         else:
-            fraction = max(0.0, min(1.0, -(x1 * dx + y1 * dy) / length_squared))
+            fraction = max(0.0, min(1.0, -(x1 * dx + y1 * dy) / (segment_length * segment_length)))
             distance = math.hypot(x1 + fraction * dx, y1 + fraction * dy)
-        nearest = min(nearest, distance)
-    return nearest
+        if distance < nearest:
+            nearest = distance
+            nearest_progress = traveled + fraction * segment_length
+        traveled += segment_length
+    return nearest, nearest_progress
 
 
 @app.get("/api/geocode")
@@ -416,10 +377,10 @@ def estimated_signal_wait(item):
 def get_route_signal_estimate(crossing):
     intersection_id = str(crossing["intersectionId"])
     cached = route_signal_cache.get(intersection_id)
-    if cached and time.time() - cached["timestamp"] < CACHE_TTL:
-        return cached["wait"], cached["source"], deepcopy(cached["signals"])
+    if cached and time.time() - cached["timestamp"] < ROUTE_SIGNAL_CACHE_TTL:
+        return cached["source"], deepcopy(cached["signals"]), cached["observedAt"]
 
-    wait, source = 30.0, "fallback"
+    source = "fallback"
     direction_prefixes = {
         "north": "nt", "south": "st", "east": "et", "west": "wt",
         "northeast": "ne", "northwest": "nw", "southeast": "se", "southwest": "sw",
@@ -443,20 +404,49 @@ def get_route_signal_estimate(crossing):
                 responses.append([])
         timing_item = responses[0][0] if responses[0] else {}
         status_item = responses[1][0] if responses[1] else {}
-        waits = []
         for direction, prefix in direction_prefixes.items():
             remaining = to_seconds(timing_item.get(f"{prefix}PdsgRmdrCs"))
             status_name = status_item.get(f"{prefix}PdsgStatNm") or timing_item.get(f"{prefix}PdsgStatNm")
             signals[direction] = {"status": status_name, "remainingSeconds": remaining}
-            if remaining is not None and remaining <= 180:
-                waits.append(remaining)
-        if waits:
-            wait, source = min(waits), "live"
+        if any(value["remainingSeconds"] is not None or value["status"] for value in signals.values()):
+            source = "live"
 
+    observed_at = time.time()
     route_signal_cache[intersection_id] = {
-        "timestamp": time.time(), "wait": wait, "source": source, "signals": signals,
+        "timestamp": observed_at, "observedAt": observed_at,
+        "source": source, "signals": signals,
     }
-    return wait, source, deepcopy(signals)
+    return source, deepcopy(signals), observed_at
+
+
+def predict_signal_wait(signals, eta_seconds, sample_age_seconds=0):
+    """도착 시점에 남을 신호시간을 추정합니다. 실제 횡단 방향은 미확인입니다."""
+    estimates = []
+    for direction, signal in signals.items():
+        status = signal.get("status")
+        remaining = signal.get("remainingSeconds")
+        if remaining is not None:
+            remaining = max(0.0, float(remaining) - max(0.0, sample_age_seconds))
+        if status == "stop-And-Remain" and remaining is not None:
+            if eta_seconds < remaining:
+                wait = remaining - eta_seconds
+                message = "현재 빨간불 잔여시간에서 도착 시간을 뺐어요"
+            else:
+                wait = FALLBACK_SIGNAL_WAIT_SECONDS
+                message = "현재 빨간불 종료 뒤 다음 보행 주기를 몰라 30초로 가정했어요"
+        elif status in GREEN_SIGNAL_STATUSES and remaining is not None and eta_seconds <= remaining:
+            wait = 0.0
+            message = "현재 보행 가능 신호가 도착 예상까지 이어질 수 있어요"
+        elif status in GREEN_SIGNAL_STATUSES and remaining is not None:
+            wait = FALLBACK_SIGNAL_WAIT_SECONDS
+            message = "현재 녹색 신호가 끝난 뒤 주기 정보가 없어 30초로 가정했어요"
+        else:
+            wait = FALLBACK_SIGNAL_WAIT_SECONDS
+            message = "도착 시점의 신호 주기 정보가 없어 30초로 가정했어요"
+        estimates.append((wait, direction, status, remaining, message))
+    if not estimates:
+        return FALLBACK_SIGNAL_WAIT_SECONDS, None, None, None, "실시간 신호를 받지 못해 30초로 가정했어요"
+    return min(estimates, key=lambda entry: entry[0])
 
 
 @app.get("/api/intersections/nearby")
@@ -502,24 +492,27 @@ def map_signals(lat: float, lon: float, radius_m: float = 700, limit: int = 6):
     nearby = nearby_intersections(lat, lon, radius_m, limit)
     signals = []
     for crossing in nearby["intersections"]:
-        wait, source, directions = get_route_signal_estimate(crossing)
+        source, directions, observed_at = get_route_signal_estimate(crossing)
         signals.append({
             **crossing,
             "signalWaitSeconds": round(wait),
             "estimateSource": source,
+            "observedAt": observed_at,
             "pedestrianSignals": directions,
         })
     return {"count": len(signals), "signals": signals, "dataSource": nearby["dataSource"]}
 
 
 @app.get("/api/route")
-def pedestrian_route(start_lat: float, start_lon: float, end_lat: float, end_lon: float, mode: str = "time"):
+def pedestrian_route(start_lat: float, start_lon: float, end_lat: float, end_lon: float, mode: str = "time", walking_speed_mps: float = 1.2):
     """카카오 도보 경로 후보에 T-Data 보행신호 대기 추정치를 더해 반환합니다."""
     for lat, lon in ((start_lat, start_lon), (end_lat, end_lon)):
         if not (-90 <= lat <= 90 and -180 <= lon <= 180):
             raise HTTPException(status_code=422, detail="좌표 범위가 올바르지 않습니다.")
     if mode not in ("distance", "time"):
         raise HTTPException(status_code=422, detail="mode는 distance 또는 time이어야 합니다.")
+    if not 0.5 <= walking_speed_mps <= 2.0:
+        raise HTTPException(status_code=422, detail="walking_speed_mps는 0.5~2.0 사이여야 합니다.")
     if not KAKAO_REST_API_KEY:
         raise HTTPException(status_code=503, detail="카카오 도보 경로를 사용하려면 backend/.env의 KAKAO_REST_API_KEY를 설정해 주세요.")
 
@@ -576,28 +569,43 @@ def pedestrian_route(start_lat: float, start_lon: float, end_lat: float, end_lon
         route_signatures.add(signature)
         properties = route.get("properties", {})
         path_points = [(point[1], point[0]) for point in coords if len(point) >= 2]
-        route_signals = {}
+        route_signals = []
         if all_intersections and path_points:
             for crossing in all_intersections:
-                nearest = point_to_route_distance_m(crossing["lat"], crossing["lon"], path_points)
+                nearest, progress = point_to_route_metrics(crossing["lat"], crossing["lon"], path_points)
                 if nearest <= 35:
-                    route_signals[crossing["intersectionId"]] = crossing
+                    route_signals.append(({**crossing, "routeProgressMeters": round(progress)}, progress))
+        route_signals.sort(key=lambda item: item[1])
         live_signals = []
         estimated_wait = 0.0
         live_count = 0
-        for crossing in route_signals.values():
-            wait, source, directions = get_route_signal_estimate(crossing)
+        for crossing, progress in route_signals:
+            source, directions, observed_at = get_route_signal_estimate(crossing)
+            eta_seconds = progress / walking_speed_mps
+            wait, direction, status, remaining, message = predict_signal_wait(
+                directions, eta_seconds, max(0.0, time.time() - observed_at)
+            )
             estimated_wait += wait
             live_count += source == "live"
-            live_signals.append({**crossing, "estimatedWaitSeconds": round(wait, 1), "estimateSource": source, "pedestrianSignals": directions})
+            live_signals.append({
+                **crossing, "arrivalSeconds": round(eta_seconds),
+                "estimatedWaitSeconds": round(wait, 1), "estimateSource": source,
+                "observedAt": observed_at, "forecastDirection": direction,
+                "forecastStatus": status, "forecastRemainingSeconds": remaining,
+                "forecastMessage": message, "pedestrianSignals": directions,
+            })
+        distance_meters = float(properties.get("totalDistance", 0))
+        walking_seconds = distance_meters / walking_speed_mps
         candidates.append({
             "id": len(candidates),
             "routeMode": route_mode,
             "routeModeLabel": {"BROAD_FIRST": "넓은 길 우선", "SHORTEST": "최단 경로", "ACCESSIBLE": "편안한 길"}.get(route_mode, route_mode),
-            "distanceMeters": round(float(properties.get("totalDistance", 0))),
-            "walkingSeconds": round(float(properties.get("totalTime", 0))),
+            "distanceMeters": round(distance_meters),
+            "walkingSeconds": round(walking_seconds),
+            "providerWalkingSeconds": round(float(properties.get("totalTime", 0))),
+            "walkingSpeedMps": walking_speed_mps,
             "signalWaitSeconds": round(estimated_wait),
-            "estimatedTotalSeconds": round(float(properties.get("totalTime", 0)) + estimated_wait),
+            "estimatedTotalSeconds": round(walking_seconds + estimated_wait),
             "signals": live_signals,
             "geometry": {"type": "LineString", "coordinates": coords},
             "liveSignalCount": live_count,
@@ -614,7 +622,7 @@ def pedestrian_route(start_lat: float, start_lon: float, end_lat: float, end_lon
         "mode": selected_mode,
         "selectedRoute": selected,
         "candidates": candidates,
-        "estimateNotice": "카카오 도보 경로의 예상시간에 경로 주변 교차로의 T-Data 보행신호 대기 추정치를 더한 참고값입니다. 실시간값이 없는 교차로는 30초를 가정하며, 실제 횡단보도별 신호와 경로를 연결한 계산은 아닙니다.",
+        "estimateNotice": f"출발 시 지금 걷기 시작한다고 가정하고 선택 속도 {walking_speed_mps:.1f}m/s로 신호까지 걸리는 시간을 반영했습니다. T-Data 신호 상태·잔여시간은 도착 시점까지 외삽한 추정이며, 교차로 중심점에서 35m 이내 후보를 사용합니다. 실제 횡단 방향 연결과 다음 신호 주기는 제공되지 않아 30초 가정이 포함될 수 있습니다.",
         "signalDataAvailable": any(candidate["liveSignalCount"] > 0 for candidate in candidates),
         "routeProvider": "Kakao Walk",
     }
