@@ -58,11 +58,18 @@ function SignalBuddy({ signal, walkingSpeed }) {
   const remaining = Math.max(0, eta - elapsed);
   const progress = eta > 0 ? Math.min(100, elapsed / eta * 100) : 100;
   const pace = signal.routeProgressMeters && eta > 0 ? signal.routeProgressMeters / eta : walkingSpeed;
-  const paceHint = pace > 1.5
-    ? "이번 신호에 맞추려면 빠른 걸음이 필요해요. 서두르지 말고 다음 신호를 기다려요."
-    : signal.estimatedWaitSeconds > 0
-      ? `약 ${pace.toFixed(1)}m/s로 걸어도 도착 뒤 ${formatDuration(signal.estimatedWaitSeconds)} 정도 기다릴 수 있어요.`
-      : "지금 속도로 걸으면 도착할 즈음 보행 신호가 켜질 가능성이 있어요.";
+  const greenMatchSpeed = Number(signal.greenMatchSpeedMps);
+  const paceHint = Number.isFinite(greenMatchSpeed) && greenMatchSpeed >= 0.5 && greenMatchSpeed <= 1.5
+    ? `약 ${greenMatchSpeed.toFixed(1)}m/s로 걸으면 계산상 신호가 바뀔 즈음 도착할 수 있어요.`
+    : Number.isFinite(greenMatchSpeed) && greenMatchSpeed > 1.5
+      ? `이번 신호에 맞추려면 ${greenMatchSpeed.toFixed(1)}m/s가 필요해 빠른 속도예요. 서두르지 말고 다음 신호를 기다려요.`
+      : Number.isFinite(greenMatchSpeed) && greenMatchSpeed < 0.5
+        ? "현재 계산상 천천히 출발하거나 잠시 기다리면 신호 전환에 맞출 수 있어요."
+        : pace > 1.5
+          ? "이번 신호에 맞추려면 빠른 걸음이 필요해요. 서두르지 말고 다음 신호를 기다려요."
+          : signal.estimatedWaitSeconds > 0
+            ? `약 ${pace.toFixed(1)}m/s로 걸어도 도착 뒤 ${formatDuration(signal.estimatedWaitSeconds)} 정도 기다릴 수 있어요.`
+            : "지금 속도로 걸으면 도착할 즈음 보행 신호가 켜질 가능성이 있어요.";
   return <section className="signal-buddy" aria-label="신호 도착 예측 동행 안내">
     <div className="buddy-heading"><span className="buddy-face" aria-hidden="true">🚦</span><div><b>초롱이의 신호 산책</b><small>실제 위치 추적이 아닌 속도 미리보기예요</small></div><span className="buddy-pill">예측</span></div>
     <div className="buddy-track" aria-label={`신호까지 ${formatDuration(remaining)} 예상`}>
