@@ -1,0 +1,928 @@
+
+import os
+from pathlib import Path
+from typing import Any, Dict
+
+import requests
+from dotenv import load_dotenv
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+import time
+from copy import deepcopy
+import csv
+import math
+import threading
+from functools import lru_cache
+from fastapi.middleware.cors import CORSMiddleware
+
+
+# backend/.env 파일에서 API 키 불러오기
+load_dotenv(Path(__file__).resolve().parent / ".env", override=True)
+API_KEY = os.getenv("TDATA_API_KEY")
+KAKAO_REST_API_KEY = os.getenv("KAKAO_REST_API_KEY")
+
+
+# 서울 T-Data 신호제어기 신호 잔여시간 Open API
+TDATA_URL = (
+    "https://t-data.seoul.go.kr/"
+    "apig/apiman-gateway/"
+    "tapi/v2xSignalPhaseTimingCurrentInfo/1.0"
+)
+STATUS_URL = (
+    "https://t-data.seoul.go.kr/"
+    "apig/apiman-gateway/"
+    "tapi/v2xSignalPhaseCurrentInfo/1.0"
+)
+INTERSECTION_CSV = Path(__file__).resolve().parent / "data" / "intersections.csv"
+KAKAO_WALK_URL = "https://dapi.kakao.com/v2/routing/walk"
+GEOCODING_URL = "https://photon.komoot.io/api/"
+geocode_cache = {}
+geocode_lock = threading.Lock()
+last_geocode_request = 0.0
+
+app = FastAPI(
+    title="Signal Walk API",
+    description="서울시 실시간 신호정보를 이용한 보행 최단시간 서비스",
+    version="0.1.0",
+)
+
+# 신호등 API 응답을 임시 저장하는 공간
+signal_cache = {}
+route_signal_cache = {}
+
+# 캐시 유지 시간: 300초(5분)
+CACHE_TTL = 300
+
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.get("/")
+def root():
+    web_index = Path(__file__).resolve().parent / "static" / "index.html"
+    if web_index.is_file():
+        return FileResponse(web_index)
+    return {
+        "service": "Signal Walk",
+        "status": "running",
+        "version": "0.1.0",
+    }
+
+
+def first_value(obj: Dict[str, Any], *keys: str):
+    """주어진 키 중 처음 발견되는 값을 반환합니다."""
+    for key in keys:
+        if key in obj:
+            return obj[key]
+    return None
+
+
+
+
+
+
+
+def to_seconds(value):
+    """검증된 잔여 시간만 초 단위로 변환합니다."""
+    if value is None or value == "":
+        return None
+
+    try:
+        numeric_value = float(value)
+    except (TypeError, ValueError):
+        return None
+
+    if not numeric_value.is_integer() or numeric_value < 0:
+        return None
+
+    # 확인되지 않은 특수값은 계산에서 제외
+    if numeric_value == 36001:
+        return None
+
+    # T-Data 공식 단위가 0.1초임을 전제로 변환
+    return numeric_value / 10
+
+    """T-Data의 0.1초 단위 잔여시간을 초 단위로 변환합니다."""
+    if value is None or value == "":
+        return None
+
+    try:
+        numeric_value = float(value)
+    except (TypeError, ValueError):
+        return None
+
+    if not numeric_value.is_integer() or numeric_value < 0:
+        return None
+
+    # 36001은 현재 실제 잔여시간인지 확인되지 않아
+    # 임시로 계산에서 제외합니다. 공식 특수값이라는 의미는 아닙니다.
+    if numeric_value == 36001:
+        return None
+
+    return numeric_value / 10
+
+    """단위와 유효성이 검증된 잔여 시간만 반환합니다."""
+    if value is None or value == "":
+        return None
+
+    try:
+        numeric_value = float(value)
+    except (TypeError, ValueError):
+        return None
+
+    # 숫자가 아니거나 유효하지 않은 값 제외
+    if not numeric_value.is_integer() or numeric_value < 0:
+        return None
+
+    # 현재 관측된 값으로는 실제 시간인지 확인할 수 없음
+    # 공식 데이터 명세 확인 전에는 시간 계산에 사용하지 않음
+    return None
+
+    """검증되지 않은 잔여시간은 계산에 사용하지 않습니다."""
+    if value is None or value == "":
+        return None
+
+    try:
+        numeric_value = float(value)
+    except (TypeError, ValueError):
+        return None
+
+    # 현재 관측된 36001은 실제 잔여시간인지 확인되지 않았습니다.
+    if numeric_value == 36001:
+        return None
+
+    # 음수나 비정상적인 값은 일단 제외합니다.
+    if numeric_value < 0:
+        return None
+
+    # 단위가 0.1초라는 가정은 아직 검증되지 않았습니다.
+    return None
+
+
+def normalize_item(item: Dict[str, Any]) -> Dict[str, Any]:
+    """원본 신호정보를 서비스에서 사용하기 편한 구조로 변환합니다."""
+    directions = {
+        "north": ("ntPdsgStatNm", "ntPdsgRmdrCs"),
+        "south": ("stPdsgStatNm", "stPdsgRmdrCs"),
+        "east": ("etPdsgStatNm", "etPdsgRmdrCs"),
+        "west": ("wtPdsgStatNm", "wtPdsgRmdrCs"),
+        "northeast": ("nePdsgStatNm", "nePdsgRmdrCs"),
+        "northwest": ("nwPdsgStatNm", "nwPdsgRmdrCs"),
+        "southeast": ("sePdsgStatNm", "sePdsgRmdrCs"),
+        "southwest": ("swPdsgStatNm", "swPdsgRmdrCs"),
+    }
+
+    pedestrian_signals = {}
+
+    for direction, (status_key, remaining_key) in directions.items():
+        raw_remaining = item.get(remaining_key)
+
+        pedestrian_signals[direction] = {
+            "status": item.get(status_key),
+            "remainingSeconds": to_seconds(raw_remaining),
+            "rawRemaining": raw_remaining,
+        }
+
+    return {
+        "intersectionId": first_value(item, "itstId", "itst_id"),
+        "equipmentId": first_value(item, "eqmnId", "eqmn_id"),
+        "transmissionUtcTime": first_value(
+            item, "trsmUtcTime", "trsm_utc_time"
+        ),
+        "messageCreatedTime": first_value(
+            item, "msgCreatTime", "msg_creat_time"
+        ),
+        "pedestrianSignals": pedestrian_signals,
+        "raw": item,
+    }
+
+
+def extract_items(data: Any):
+    """API 응답에서 신호정보 배열을 찾아 반환합니다."""
+    if isinstance(data, list):
+        return data
+
+    if not isinstance(data, dict):
+        return []
+
+    for key in ("data", "items", "item", "body", "result"):
+        value = data.get(key)
+
+        if isinstance(value, list):
+            return value
+
+        if isinstance(value, dict):
+            nested = extract_items(value)
+            if nested:
+                return nested
+
+    return []
+
+
+@lru_cache(maxsize=1)
+def load_intersections():
+    """T-Data 공개 교차로 CSV의 ID/좌표를 메모리에 읽습니다."""
+    if not INTERSECTION_CSV.exists():
+        return []
+    records = []
+    with INTERSECTION_CSV.open("r", encoding="utf-8-sig", newline="") as source:
+        for row in csv.DictReader(source):
+            try:
+                lat = float(row.get("mapCtptIntLat", ""))
+                lon = float(row.get("mapCtptIntLot", ""))
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(lat) or not math.isfinite(lon):
+                continue
+            records.append({
+                "intersectionId": row.get("itstId"),
+                "name": row.get("itstNm"),
+                "lat": lat,
+                "lon": lon,
+            })
+    return records
+
+
+def haversine_m(lat1, lon1, lat2, lon2):
+    radius = 6371000
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * radius * math.asin(math.sqrt(a))
+
+
+def point_to_route_distance_m(lat, lon, path_points):
+    """교차로 중심점에서 위경도 경로 선분까지의 최소 근사 거리(미터)."""
+    if not path_points:
+        return math.inf
+    longitude_scale = 111320 * math.cos(math.radians(lat))
+    route_xy = [
+        ((point_lon - lon) * longitude_scale, (point_lat - lat) * 110540)
+        for point_lat, point_lon in path_points
+    ]
+    if len(route_xy) == 1:
+        return math.hypot(*route_xy[0])
+
+    nearest = math.inf
+    for (x1, y1), (x2, y2) in zip(route_xy, route_xy[1:]):
+        dx, dy = x2 - x1, y2 - y1
+        length_squared = dx * dx + dy * dy
+        if length_squared == 0:
+            distance = math.hypot(x1, y1)
+        else:
+            fraction = max(0.0, min(1.0, -(x1 * dx + y1 * dy) / length_squared))
+            distance = math.hypot(x1 + fraction * dx, y1 + fraction * dy)
+        nearest = min(nearest, distance)
+    return nearest
+
+
+@app.get("/api/geocode")
+def geocode(query: str):
+    """사용자가 직접 제출한 주소/장소 검색을 좌표 후보로 변환합니다."""
+    normalized_query = " ".join(query.split())
+    if len(normalized_query) < 2 or len(normalized_query) > 120:
+        raise HTTPException(status_code=422, detail="검색어는 2~120자로 입력해 주세요.")
+
+    cache_key = normalized_query.casefold()
+    cached = geocode_cache.get(cache_key)
+    if cached and time.time() - cached["timestamp"] < 86400:
+        return {"query": normalized_query, "results": deepcopy(cached["results"]), "cached": True}
+
+    global last_geocode_request
+    try:
+        # Photon 공개 인스턴스의 부담을 줄이도록 요청을 초당 1회 이하로 제한합니다.
+        with geocode_lock:
+            wait_seconds = 1.0 - (time.monotonic() - last_geocode_request)
+            if wait_seconds > 0:
+                time.sleep(wait_seconds)
+            response = requests.get(
+                GEOCODING_URL,
+                params={"q": normalized_query, "limit": 5},
+                headers={"User-Agent": "SignalWalk/0.2 (local pedestrian routing app)", "Accept-Language": "ko"},
+                timeout=10,
+            )
+            last_geocode_request = time.monotonic()
+        response.raise_for_status()
+        data = response.json()
+    except requests.exceptions.Timeout:
+        raise HTTPException(status_code=504, detail="장소 검색 응답 시간이 초과되었습니다.")
+    except requests.exceptions.RequestException as exc:
+        raise HTTPException(status_code=502, detail=f"장소 검색 서비스 연결 실패: {type(exc).__name__}")
+    except ValueError:
+        raise HTTPException(status_code=502, detail="장소 검색 응답을 해석할 수 없습니다.")
+
+    results = []
+    for feature in data.get("features", []):
+        coordinates = feature.get("geometry", {}).get("coordinates", [])
+        properties = feature.get("properties", {})
+        if len(coordinates) < 2:
+            continue
+        lon, lat = coordinates[:2]
+        if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+            continue
+        label_parts = [properties.get("name"), properties.get("street"), properties.get("housenumber"), properties.get("district"), properties.get("city"), properties.get("state")]
+        label = ", ".join(dict.fromkeys(str(part) for part in label_parts if part))
+        results.append({"label": label or normalized_query, "lat": lat, "lon": lon})
+
+    geocode_cache[cache_key] = {"timestamp": time.time(), "results": results}
+    return {"query": normalized_query, "results": results, "cached": False}
+
+
+@app.get("/api/places/search")
+def search_kakao_places(query: str):
+    """카카오 로컬 키워드 검색으로 장소 후보를 찾아 좌표를 반환합니다."""
+    normalized_query = " ".join(query.split())
+    if len(normalized_query) < 2 or len(normalized_query) > 120:
+        raise HTTPException(status_code=422, detail="검색어는 2~120자로 입력해 주세요.")
+    if not KAKAO_REST_API_KEY:
+        raise HTTPException(status_code=503, detail="장소 검색을 사용하려면 backend/.env의 KAKAO_REST_API_KEY를 설정해 주세요.")
+
+    cache_key = f"kakao:{normalized_query.casefold()}"
+    cached = geocode_cache.get(cache_key)
+    if cached and time.time() - cached["timestamp"] < 86400:
+        return {"query": normalized_query, "results": deepcopy(cached["results"]), "cached": True}
+
+    try:
+        response = requests.get(
+            "https://dapi.kakao.com/v2/local/search/keyword.json",
+            params={"query": normalized_query, "size": 10},
+            headers={"Authorization": f"KakaoAK {KAKAO_REST_API_KEY}"},
+            timeout=10,
+        )
+        if response.status_code in (401, 403):
+            raise HTTPException(status_code=502, detail="카카오 장소 검색 인증에 실패했습니다. REST API 키와 Kakao Local 사용 설정을 확인해 주세요.")
+        if response.status_code == 429:
+            raise HTTPException(status_code=503, detail="카카오 장소 검색 요청 한도에 도달했습니다. 잠시 후 다시 시도해 주세요.")
+        response.raise_for_status()
+        data = response.json()
+    except HTTPException:
+        raise
+    except requests.exceptions.Timeout:
+        raise HTTPException(status_code=504, detail="카카오 장소 검색 응답 시간이 초과되었습니다.")
+    except requests.exceptions.RequestException as exc:
+        raise HTTPException(status_code=502, detail=f"카카오 장소 검색 연결 실패: {type(exc).__name__}")
+    except ValueError:
+        raise HTTPException(status_code=502, detail="카카오 장소 검색 응답을 해석할 수 없습니다.")
+
+    results = []
+    for place in data.get("documents", []):
+        try:
+            lon, lat = float(place["x"]), float(place["y"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+            continue
+        label = place.get("place_name") or place.get("address_name") or normalized_query
+        address = place.get("road_address_name") or place.get("address_name")
+        category = place.get("category_name")
+        details = " · ".join(part for part in (category, address) if part)
+        results.append({"label": label, "lat": lat, "lon": lon, "address": address, "category": category, "placeUrl": place.get("place_url"), "details": details})
+
+    geocode_cache[cache_key] = {"timestamp": time.time(), "results": results}
+    return {"query": normalized_query, "results": results, "cached": False}
+
+
+def parse_fusion_items(data):
+    if isinstance(data, dict) and any(key in data for key in ("itstId", "itst_id")):
+        return [data]
+    return [item for item in extract_items(data) if isinstance(item, dict)]
+
+
+def estimated_signal_wait(item):
+    """방향 판별 전 MVP 추정: 각 교차로의 보행 잔여시간 중 작은 값."""
+    values = []
+    for direction in ("nt", "st", "et", "wt", "ne", "nw", "se", "sw"):
+        raw = item.get(f"{direction}PdsgRmdrCs")
+        seconds = to_seconds(raw)
+        if seconds is not None and 0 <= seconds <= 180:
+            values.append(seconds)
+    if values:
+        return min(values), "live"
+    # 데이터 미수신 시 알려진 보행주기 정보 없이 30초/교차로만 사용
+    return 30.0, "fallback"
+
+
+def get_route_signal_estimate(crossing):
+    intersection_id = str(crossing["intersectionId"])
+    cached = route_signal_cache.get(intersection_id)
+    if cached and time.time() - cached["timestamp"] < CACHE_TTL:
+        return cached["wait"], cached["source"], deepcopy(cached["signals"])
+
+    wait, source = 30.0, "fallback"
+    direction_prefixes = {
+        "north": "nt", "south": "st", "east": "et", "west": "wt",
+        "northeast": "ne", "northwest": "nw", "southeast": "se", "southwest": "sw",
+    }
+    signals = {}
+    if API_KEY:
+        params = {
+            "apikey": API_KEY,
+            "type": "json",
+            "pageNo": 1,
+            "numOfRows": 10,
+            "itstId": intersection_id,
+            "sggCd": "11030",
+        }
+        responses = []
+        for endpoint in (TDATA_URL, STATUS_URL):
+            try:
+                signal_response = requests.get(endpoint, params=params, timeout=5)
+                responses.append(parse_fusion_items(signal_response.json()) if signal_response.ok else [])
+            except (requests.exceptions.RequestException, ValueError):
+                responses.append([])
+        timing_item = responses[0][0] if responses[0] else {}
+        status_item = responses[1][0] if responses[1] else {}
+        waits = []
+        for direction, prefix in direction_prefixes.items():
+            remaining = to_seconds(timing_item.get(f"{prefix}PdsgRmdrCs"))
+            status_name = status_item.get(f"{prefix}PdsgStatNm") or timing_item.get(f"{prefix}PdsgStatNm")
+            signals[direction] = {"status": status_name, "remainingSeconds": remaining}
+            if remaining is not None and remaining <= 180:
+                waits.append(remaining)
+        if waits:
+            wait, source = min(waits), "live"
+
+    route_signal_cache[intersection_id] = {
+        "timestamp": time.time(), "wait": wait, "source": source, "signals": signals,
+    }
+    return wait, source, deepcopy(signals)
+
+
+@app.get("/api/intersections/nearby")
+def nearby_intersections(lat: float, lon: float, radius_m: float = 800, limit: int = 30):
+    """경로점 주변 T-Data 교차로 후보를 찾습니다."""
+    if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+        raise HTTPException(status_code=422, detail="좌표 범위가 올바르지 않습니다.")
+    if radius_m <= 0 or radius_m > 5000 or limit <= 0 or limit > 100:
+        raise HTTPException(status_code=422, detail="검색 반경 또는 개수 범위가 올바르지 않습니다.")
+    nearby = []
+    for item in load_intersections():
+        distance = haversine_m(lat, lon, item["lat"], item["lon"])
+        if distance <= radius_m:
+            nearby.append({**item, "distanceMeters": round(distance)})
+    nearby.sort(key=lambda item: item["distanceMeters"])
+    return {"count": min(len(nearby), limit), "intersections": nearby[:limit], "dataSource": "T-Data CSV"}
+
+
+@app.get("/api/intersections/search")
+def search_intersections(query: str, limit: int = 20):
+    """T-Data 교차로 공개 데이터에서 교차로 이름을 검색합니다."""
+    normalized_query = " ".join(query.split()).casefold()
+    if len(normalized_query) < 2 or len(normalized_query) > 80:
+        raise HTTPException(status_code=422, detail="교차로 이름을 두 글자 이상 입력해 주세요.")
+    if limit < 1 or limit > 50:
+        raise HTTPException(status_code=422, detail="검색 결과 개수는 1~50 사이여야 합니다.")
+
+    matches = [
+        crossing for crossing in load_intersections()
+        if crossing.get("name") and normalized_query in crossing["name"].casefold()
+    ]
+    matches.sort(key=lambda crossing: (
+        crossing["name"].casefold() != normalized_query,
+        not crossing["name"].casefold().startswith(normalized_query),
+        crossing["name"].casefold(),
+    ))
+    return {"count": min(len(matches), limit), "intersections": matches[:limit], "dataSource": "T-Data CSV"}
+
+
+@app.get("/api/map/signals")
+def map_signals(lat: float, lon: float, radius_m: float = 700, limit: int = 6):
+    """지도 중심 주변 교차로와 방향별 실시간 보행신호를 가져옵니다."""
+    nearby = nearby_intersections(lat, lon, radius_m, limit)
+    signals = []
+    for crossing in nearby["intersections"]:
+        wait, source, directions = get_route_signal_estimate(crossing)
+        signals.append({
+            **crossing,
+            "signalWaitSeconds": round(wait),
+            "estimateSource": source,
+            "pedestrianSignals": directions,
+        })
+    return {"count": len(signals), "signals": signals, "dataSource": nearby["dataSource"]}
+
+
+@app.get("/api/route")
+def pedestrian_route(start_lat: float, start_lon: float, end_lat: float, end_lon: float, mode: str = "time"):
+    """카카오 도보 경로 후보에 T-Data 보행신호 대기 추정치를 더해 반환합니다."""
+    for lat, lon in ((start_lat, start_lon), (end_lat, end_lon)):
+        if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+            raise HTTPException(status_code=422, detail="좌표 범위가 올바르지 않습니다.")
+    if mode not in ("distance", "time"):
+        raise HTTPException(status_code=422, detail="mode는 distance 또는 time이어야 합니다.")
+    if not KAKAO_REST_API_KEY:
+        raise HTTPException(status_code=503, detail="카카오 도보 경로를 사용하려면 backend/.env의 KAKAO_REST_API_KEY를 설정해 주세요.")
+
+    # Kakao Walk returns one route per route_mode. For distance, request the
+    # shortest mode; for signal-aware time, compare distinct available modes.
+    route_modes = ["SHORTEST"] if mode == "distance" else ["BROAD_FIRST", "SHORTEST", "ACCESSIBLE"]
+    route_responses = []
+    for route_mode in route_modes:
+        try:
+            response = requests.get(
+                KAKAO_WALK_URL,
+                headers={"Authorization": f"KakaoAK {KAKAO_REST_API_KEY}"},
+                params={
+                    "start_x": start_lon, "start_y": start_lat,
+                    "end_x": end_lon, "end_y": end_lat,
+                    "input_coord": "WGS84", "output_coord": "WGS84",
+                    "route_mode": route_mode,
+                },
+                timeout=20,
+            )
+            if response.status_code in (401, 403):
+                raise HTTPException(status_code=502, detail="카카오 도보 경로 인증에 실패했습니다. REST API 키와 카카오맵 API 사용 설정을 확인해 주세요.")
+            if response.status_code == 429:
+                raise HTTPException(status_code=503, detail="카카오 도보 경로 요청 한도에 도달했습니다. 잠시 후 다시 시도해 주세요.")
+            response.raise_for_status()
+            route_responses.append((route_mode, response.json()))
+        except HTTPException:
+            raise
+        except requests.exceptions.Timeout:
+            raise HTTPException(status_code=504, detail="카카오 도보 경로 응답 시간이 초과되었습니다.")
+        except requests.exceptions.RequestException as exc:
+            raise HTTPException(status_code=502, detail=f"카카오 도보 경로 서비스를 연결할 수 없습니다: {type(exc).__name__}")
+        except ValueError:
+            raise HTTPException(status_code=502, detail="카카오 도보 경로 응답을 해석할 수 없습니다.")
+
+    candidates = []
+    all_intersections = load_intersections()
+    route_signatures = set()
+    for route_mode, data in route_responses:
+        route = data.get("route") or {}
+        if data.get("status") != "OK" or not route:
+            continue
+        coords = []
+        for leg in route.get("legs", []):
+            for step in leg.get("steps", []):
+                for point in step.get("path", {}).get("points", []):
+                    if len(point) >= 2:
+                        coords.append([float(point[0]), float(point[1])])
+        if len(coords) < 2:
+            continue
+        signature = tuple((round(point[0], 5), round(point[1], 5)) for point in coords)
+        if signature in route_signatures:
+            continue
+        route_signatures.add(signature)
+        properties = route.get("properties", {})
+        path_points = [(point[1], point[0]) for point in coords if len(point) >= 2]
+        route_signals = {}
+        if all_intersections and path_points:
+            for crossing in all_intersections:
+                nearest = point_to_route_distance_m(crossing["lat"], crossing["lon"], path_points)
+                if nearest <= 35:
+                    route_signals[crossing["intersectionId"]] = crossing
+        live_signals = []
+        estimated_wait = 0.0
+        live_count = 0
+        for crossing in route_signals.values():
+            wait, source, directions = get_route_signal_estimate(crossing)
+            estimated_wait += wait
+            live_count += source == "live"
+            live_signals.append({**crossing, "estimatedWaitSeconds": round(wait, 1), "estimateSource": source, "pedestrianSignals": directions})
+        candidates.append({
+            "id": len(candidates),
+            "routeMode": route_mode,
+            "routeModeLabel": {"BROAD_FIRST": "넓은 길 우선", "SHORTEST": "최단 경로", "ACCESSIBLE": "편안한 길"}.get(route_mode, route_mode),
+            "distanceMeters": round(float(properties.get("totalDistance", 0))),
+            "walkingSeconds": round(float(properties.get("totalTime", 0))),
+            "signalWaitSeconds": round(estimated_wait),
+            "estimatedTotalSeconds": round(float(properties.get("totalTime", 0)) + estimated_wait),
+            "signals": live_signals,
+            "geometry": {"type": "LineString", "coordinates": coords},
+            "liveSignalCount": live_count,
+        })
+
+    if not candidates:
+        raise HTTPException(status_code=404, detail="카카오에서 선택한 두 위치 사이의 도보 경로를 찾지 못했습니다.")
+
+    key = "distanceMeters" if mode == "distance" else "estimatedTotalSeconds"
+    selected = min(candidates, key=lambda candidate: candidate[key])
+    selected_mode = "distance" if mode == "distance" else "estimatedTotalTime"
+    return {
+        "success": True,
+        "mode": selected_mode,
+        "selectedRoute": selected,
+        "candidates": candidates,
+        "estimateNotice": "카카오 도보 경로의 예상시간에 경로 주변 교차로의 T-Data 보행신호 대기 추정치를 더한 참고값입니다. 실시간값이 없는 교차로는 30초를 가정하며, 실제 횡단보도별 신호와 경로를 연결한 계산은 아닙니다.",
+        "signalDataAvailable": any(candidate["liveSignalCount"] > 0 for candidate in candidates),
+        "routeProvider": "Kakao Walk",
+    }
+
+
+@app.get("/api/transit-route")
+def transit_route(start_lat: float, start_lon: float, end_lat: float, end_lon: float):
+    """Kakao 대중교통 경로를 받아 지도 표시용 경로와 요약으로 정리합니다."""
+    for lat, lon in ((start_lat, start_lon), (end_lat, end_lon)):
+        if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+            raise HTTPException(status_code=422, detail="좌표 범위가 올바르지 않습니다.")
+    if not KAKAO_REST_API_KEY:
+        raise HTTPException(
+            status_code=503,
+            detail="대중교통 경로를 사용하려면 backend/.env의 KAKAO_REST_API_KEY를 설정하고 백엔드를 다시 시작해 주세요.",
+        )
+
+    try:
+        response = requests.get(
+            "https://dapi.kakao.com/v2/routing/publictraffic",
+            headers={"Authorization": f"KakaoAK {KAKAO_REST_API_KEY}"},
+            params={
+                "start_x": start_lon, "start_y": start_lat,
+                "end_x": end_lon, "end_y": end_lat,
+                "input_coord": "WGS84", "output_coord": "WGS84",
+            },
+            timeout=20,
+        )
+        if response.status_code == 401:
+            raise HTTPException(status_code=502, detail="카카오 REST API 키가 올바른지 확인해 주세요.")
+        if response.status_code == 403:
+            try:
+                kakao_error = response.json()
+            except ValueError:
+                kakao_error = {}
+            kakao_message = str(kakao_error.get("message", ""))
+            if "disabled OPEN_MAP_AND_LOCAL service" in kakao_message:
+                detail = "카카오디벨로퍼스에서 이 앱의 카카오맵 API 사용 설정을 ON으로 켜 주세요."
+            else:
+                detail = "카카오맵 API가 비활성 상태이거나 호출 권한이 없습니다. 카카오 앱의 사용 설정과 REST API 키 상태를 확인해 주세요."
+            raise HTTPException(status_code=502, detail=detail)
+        if response.status_code == 429:
+            raise HTTPException(status_code=503, detail="카카오 대중교통 API 호출 한도에 도달했습니다. 잠시 후 다시 시도해 주세요.")
+        response.raise_for_status()
+        data = response.json()
+    except HTTPException:
+        raise
+    except requests.exceptions.RequestException as exc:
+        raise HTTPException(status_code=502, detail=f"카카오 대중교통 경로 서비스를 연결할 수 없습니다: {type(exc).__name__}")
+    except ValueError:
+        raise HTTPException(status_code=502, detail="카카오 대중교통 경로 응답을 해석할 수 없습니다.")
+
+    if data.get("status") != "OK":
+        status = data.get("status", "NO_RESULTS")
+        messages = {
+            "STARTNODES_NULL": "출발지 주변에서 대중교통 정류장이나 역을 찾지 못했습니다.",
+            "ENDNODES_NULL": "목적지 주변에서 대중교통 정류장이나 역을 찾지 못했습니다.",
+            "EQUAL_POINTS": "출발지와 목적지가 같습니다.",
+            "NO_RESULTS": "두 위치 사이 대중교통 경로가 없습니다.",
+        }
+        raise HTTPException(status_code=404, detail=messages.get(status, f"대중교통 경로를 찾지 못했습니다 ({status})."))
+
+    routes = []
+    for index, route in enumerate(data.get("routes", [])):
+        properties = route.get("properties", {})
+        geometry = []
+        steps = []
+        for step in route.get("steps", []):
+            step_props = step.get("properties", {})
+            step_type = step_props.get("type", "WALKING")
+            guidance = step_props.get("guidance", "")
+            vehicles = step_props.get("vehicles", []) or []
+            stops = step_props.get("stops", []) or []
+            steps.append({
+                "type": step_type,
+                "guidance": guidance,
+                "distanceMeters": step_props.get("distance", 0),
+                "durationSeconds": step_props.get("time", 0),
+                "vehicles": [vehicle.get("name") or vehicle.get("type") for vehicle in vehicles],
+                "stops": [stop.get("name") for stop in stops if stop.get("name")],
+            })
+            for point in step.get("path", {}).get("points", []):
+                if isinstance(point, (list, tuple)) and len(point) >= 2:
+                    coordinate = [point[0], point[1]]
+                    if not geometry or coordinate != geometry[-1]:
+                        geometry.append(coordinate)
+        fare = properties.get("fare", {}) or {}
+        routes.append({
+            "id": index,
+            "type": properties.get("type", "BUS_AND_SUBWAY"),
+            "totalDistanceMeters": properties.get("totalDistance", 0),
+            "totalTimeSeconds": properties.get("totalTime", 0),
+            "transfers": properties.get("transfers", 0),
+            "fare": fare.get("value", fare.get("min")),
+            "geometry": geometry,
+            "steps": steps,
+        })
+
+    if not routes:
+        raise HTTPException(status_code=404, detail="두 위치 사이 대중교통 경로가 없습니다.")
+    routes.sort(key=lambda item: item["totalTimeSeconds"])
+    return {
+        "success": True,
+        "routes": routes[:5],
+        "landingURL": data.get("properties", {}).get("landingURL"),
+        "routeCount": data.get("properties", {}).get("total", len(routes)),
+    }
+
+
+@app.get("/api/health")
+def health():
+    """서버 상태와 API 키 설정 여부를 확인합니다."""
+    return {
+        "apiKeyConfigured": bool(API_KEY),
+        "tdataUrl": TDATA_URL,
+    }
+
+
+@app.get("/api/signal/{itst_id}")
+
+def get_signal(itst_id: int):
+    """교차로 ID를 이용해 T-Data 신호정보를 조회합니다."""
+
+    # 1. 저장된 정보가 있는지 확인
+    cached = signal_cache.get(itst_id)
+
+    if cached:
+        elapsed = time.time() - cached["timestamp"]
+
+        if elapsed < CACHE_TTL:
+            result = deepcopy(cached["result"])
+            result["cached"] = True
+            result["cacheAgeSeconds"] = int(elapsed)
+            return result
+
+    # 2. API 키 확인
+    if not API_KEY:
+        raise HTTPException(
+            status_code=500,
+            detail=(
+                "TDATA_API_KEY가 설정되지 않았습니다. "
+                "backend/.env 파일을 확인하세요."
+            ),
+        )
+
+    # 3. 서울시 API 요청
+    
+    params = {
+        "apikey": API_KEY,
+        "type": "json",
+        "pageNo": 1,
+        "numOfRows": 10,
+        "itstId": itst_id,
+        "ssgCd": "11030",
+    }
+
+
+    try:
+        response = requests.get(
+            TDATA_URL,
+            params=params,
+            timeout=10,
+        )
+        response.raise_for_status()
+        data = response.json()
+
+   
+    except requests.exceptions.Timeout:
+        raise HTTPException(
+            status_code=504,
+            detail="신호 상태 API 응답 시간이 초과되었습니다.",
+        )
+
+    except requests.exceptions.HTTPError as exc:
+        status = (
+            exc.response.status_code
+            if exc.response is not None
+            else 502
+        )
+        body = (
+            exc.response.text[:1000]
+            if exc.response is not None
+            else ""
+        )
+        raise HTTPException(
+            status_code=502,
+            detail=f"T-Data HTTP 오류 {status}: {body}",
+        )
+
+    except requests.exceptions.RequestException as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"신호 상태 API 연결 실패: {type(exc).__name__}",
+        )
+
+    except ValueError:
+        raise HTTPException(
+            status_code=502,
+            detail="신호 상태 API 응답을 JSON으로 해석할 수 없습니다.",
+        )
+
+    except requests.exceptions.RequestException as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"T-Data 연결 실패: {type(exc).__name__}",
+        )
+
+    # 4. 받아온 데이터를 화면에 맞게 정리
+    items = extract_items(data)
+
+    normalized = [
+        normalize_item(item)
+        for item in items
+        if isinstance(item, dict)
+    ]
+
+    result = {
+        "success": True,
+        "intersectionId": itst_id,
+        "count": len(normalized),
+        "signals": normalized,
+        "rawResponse": data,
+        "cached": False,
+        "cacheAgeSeconds": 0,
+    }
+
+    # 5. 성공한 결과를 5분 동안 저장
+    signal_cache[itst_id] = {
+        "timestamp": time.time(),
+        "result": deepcopy(result),
+    }
+
+    return result
+
+@app.get("/signal-status/{itst_id}")
+
+def get_signal_status(itst_id: str):
+    """서울시 신호 상태 API 응답을 확인합니다."""
+    
+    params = {
+        "apikey": API_KEY,
+        "type": "json",
+        "pageNo": 1,
+        "numOfRows": 10,
+        "itstId": itst_id,
+    }
+
+
+    try:
+        response = requests.get(
+            STATUS_URL,
+            params=params,
+            timeout=10,
+        )
+
+        # HTTP 오류의 상태 코드와 응답 본문을 확인
+        if not response.ok:
+            raise HTTPException(
+                status_code=502,
+                detail=(
+                    f"T-Data HTTP 오류 {response.status_code}: "
+                    f"{response.text[:1000]}"
+                ),
+            )
+
+        data = response.json()
+
+        return {
+            "success": True,
+            "intersectionId": itst_id,
+            "rawResponse": data,
+        }
+
+    except requests.exceptions.Timeout:
+        raise HTTPException(
+            status_code=504,
+            detail="신호 상태 API 응답 시간이 초과되었습니다.",
+        )
+
+    except requests.exceptions.RequestException as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"신호 상태 API 연결 실패: {type(exc).__name__}",
+        )
+
+    except ValueError:
+        raise HTTPException(
+            status_code=502,
+            detail="신호 상태 API 응답을 JSON으로 해석할 수 없습니다.",
+        )
+
+
+WEB_DIST = Path(__file__).resolve().parent / "static"
+if (WEB_DIST / "assets").is_dir():
+    app.mount("/assets", StaticFiles(directory=WEB_DIST / "assets"), name="assets")
+
+
+@app.get("/{full_path:path}", include_in_schema=False)
+def serve_frontend(full_path: str):
+    # API 등 백엔드 경로 오타는 SPA 문서 대신 실제 404로 유지합니다.
+    if full_path == "api" or full_path.startswith(("api/", "signal-status/")):
+        raise HTTPException(status_code=404, detail="Not found")
+
+    candidate = (WEB_DIST / full_path).resolve()
+    if WEB_DIST.resolve() in candidate.parents and candidate.is_file():
+        return FileResponse(candidate)
+
+    web_index = WEB_DIST / "index.html"
+    if web_index.is_file():
+        return FileResponse(web_index)
+    raise HTTPException(status_code=404, detail="Not found")
