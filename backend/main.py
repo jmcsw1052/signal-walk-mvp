@@ -29,12 +29,19 @@ TDATA_URL = (
     "apig/apiman-gateway/"
     "tapi/v2xSignalPhaseTimingCurrentInfo/1.0"
 )
+FUSION_URL = (
+    "https://t-data.seoul.go.kr/"
+    "apig/apiman-gateway/"
+    "tapi/v2xSignalPhaseTimingFusionCurrentInfo/1.0"
+)
 STATUS_URL = (
     "https://t-data.seoul.go.kr/"
     "apig/apiman-gateway/"
     "tapi/v2xSignalPhaseCurrentInfo/1.0"
 )
 INTERSECTION_CSV = Path(__file__).resolve().parent / "data" / "intersections.csv"
+SIGNAL_DEVICE_CSV = Path(__file__).resolve().parent / "data" / "remaining_time_signal_devices.csv"
+SIGNAL_DEVICE_SOURCE_DATE = "2026-02-19"
 KAKAO_WALK_URL = "https://dapi.kakao.com/v2/routing/walk"
 GEOCODING_URL = "https://photon.komoot.io/api/"
 geocode_cache = {}
@@ -51,8 +58,8 @@ app = FastAPI(
 signal_cache = {}
 route_signal_cache = {}
 
-# 캐시 유지 시간: 300초(5분)
-CACHE_TTL = 300
+# 통합 API가 실시간 현시를 주므로 교차로 직접 조회도 짧게 캐시합니다.
+CACHE_TTL = 15
 ROUTE_SIGNAL_CACHE_TTL = 15
 FALLBACK_SIGNAL_WAIT_SECONDS = 30
 GREEN_SIGNAL_STATUSES = {
@@ -199,6 +206,38 @@ def load_intersections():
                 "name": row.get("itstNm"),
                 "lat": lat,
                 "lon": lon,
+            })
+    return records
+
+
+@lru_cache(maxsize=1)
+def load_signal_devices():
+    """서울시 잔여시간 표시 장치 현황의 실제 설치 좌표를 읽습니다."""
+    if not SIGNAL_DEVICE_CSV.exists():
+        return []
+    records = []
+    with SIGNAL_DEVICE_CSV.open("r", encoding="utf-8-sig", newline="") as source:
+        for row in csv.DictReader(source):
+            try:
+                lat = float(row.get("lat", ""))
+                lon = float(row.get("lon", ""))
+                device_count = int(row.get("deviceCount", "1"))
+            except (TypeError, ValueError):
+                continue
+            if not (math.isfinite(lat) and math.isfinite(lon)):
+                continue
+            records.append({
+                "lat": lat,
+                "lon": lon,
+                "deviceCount": device_count,
+                "managementIds": row.get("managementIds", ""),
+                "intersectionNames": row.get("intersectionNames", ""),
+                "districts": row.get("districts", ""),
+                "addresses": row.get("addresses", ""),
+                "intersectionTypes": row.get("intersectionTypes", ""),
+                "colors": row.get("colors", ""),
+                "xKorea2000": row.get("xKorea2000", ""),
+                "yKorea2000": row.get("yKorea2000", ""),
             })
     return records
 
@@ -393,23 +432,22 @@ def get_route_signal_estimate(crossing):
             "pageNo": 1,
             "numOfRows": 10,
             "itstId": intersection_id,
-            "sggCd": "11030",
         }
-        responses = []
-        for endpoint in (TDATA_URL, STATUS_URL):
-            try:
-                signal_response = requests.get(endpoint, params=params, timeout=5)
-                responses.append(parse_fusion_items(signal_response.json()) if signal_response.ok else [])
-            except (requests.exceptions.RequestException, ValueError):
-                responses.append([])
-        timing_item = responses[0][0] if responses[0] else {}
-        status_item = responses[1][0] if responses[1] else {}
-        for direction, prefix in direction_prefixes.items():
-            remaining = to_seconds(timing_item.get(f"{prefix}PdsgRmdrCs"))
-            status_name = status_item.get(f"{prefix}PdsgStatNm") or timing_item.get(f"{prefix}PdsgStatNm")
-            signals[direction] = {"status": status_name, "remainingSeconds": remaining}
-        if any(value["remainingSeconds"] is not None or value["status"] for value in signals.values()):
-            source = "live"
+        try:
+            signal_response = requests.get(FUSION_URL, params=params, timeout=5)
+            if signal_response.ok:
+                items = parse_fusion_items(signal_response.json())
+                if items:
+                    item = items[0]
+                    for direction, prefix in direction_prefixes.items():
+                        signals[direction] = {
+                            "status": item.get(f"{prefix}PdsgStatNm"),
+                            "remainingSeconds": to_seconds(item.get(f"{prefix}PdsgRmdrCs")),
+                        }
+                    if any(value["remainingSeconds"] is not None or value["status"] for value in signals.values()):
+                        source = "live"
+        except (requests.exceptions.RequestException, ValueError):
+            pass
 
     observed_at = time.time()
     route_signal_cache[intersection_id] = {
@@ -511,6 +549,29 @@ def map_signals(lat: float, lon: float, radius_m: float = 700, limit: int = 6):
             "pedestrianSignals": directions,
         })
     return {"count": len(signals), "signals": signals, "dataSource": nearby["dataSource"]}
+
+
+@app.get("/api/map/signal-devices")
+def map_signal_devices(lat: float, lon: float, radius_m: float = 700, limit: int = 300):
+    """서울시 잔여시간 표시 장치 현황의 설치 지점을 지도에 제공합니다."""
+    if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+        raise HTTPException(status_code=422, detail="좌표 범위가 올바르지 않습니다.")
+    if radius_m <= 0 or radius_m > 5000 or limit <= 0 or limit > 500:
+        raise HTTPException(status_code=422, detail="검색 반경 또는 개수 범위가 올바르지 않습니다.")
+    devices = []
+    for device in load_signal_devices():
+        distance = haversine_m(lat, lon, device["lat"], device["lon"])
+        if distance <= radius_m:
+            devices.append({**device, "distanceMeters": round(distance)})
+    devices.sort(key=lambda item: item["distanceMeters"])
+    return {
+        "count": min(len(devices), limit),
+        "devices": devices[:limit],
+        "dataSource": "서울시 잔여시간 표시 신호등 현황",
+        "sourceDate": SIGNAL_DEVICE_SOURCE_DATE,
+        "coordinateSystem": "EPSG:5186 추정 변환, WGS84 표시",
+        "isLive": False,
+    }
 
 
 @app.get("/api/route")
@@ -749,7 +810,7 @@ def health():
     """서버 상태와 API 키 설정 여부를 확인합니다."""
     return {
         "apiKeyConfigured": bool(API_KEY),
-        "tdataUrl": TDATA_URL,
+        "tdataUrl": FUSION_URL,
     }
 
 
@@ -788,13 +849,12 @@ def get_signal(itst_id: int):
         "pageNo": 1,
         "numOfRows": 10,
         "itstId": itst_id,
-        "ssgCd": "11030",
     }
 
 
     try:
         response = requests.get(
-            TDATA_URL,
+            FUSION_URL,
             params=params,
             timeout=10,
         )

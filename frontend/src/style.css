@@ -581,6 +581,68 @@ a:focus-visible {
   height: 100% !important;
 }
 
+.map-data-legend {
+  position: absolute;
+  z-index: 400;
+  top: 14px;
+  right: 14px;
+  display: grid;
+  gap: 7px;
+  padding: 11px 13px;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.96);
+  box-shadow: 0 5px 18px rgba(15, 23, 42, 0.14);
+  color: #334155;
+  font-size: 12px;
+  pointer-events: none;
+}
+
+.map-data-legend span {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  white-space: nowrap;
+}
+
+.map-data-legend i {
+  display: inline-grid;
+  width: 19px;
+  height: 19px;
+  place-items: center;
+  font-style: normal;
+}
+
+.map-data-legend .legend-device {
+  font-size: 17px;
+}
+
+.map-data-legend .legend-intersection::before {
+  width: 11px;
+  height: 11px;
+  border: 2px solid #fff;
+  border-radius: 50%;
+  background: #2563eb;
+  box-shadow: 0 0 0 1px #1d4ed8;
+  content: "";
+}
+
+.map-data-legend small {
+  margin-top: 1px;
+  color: #64748b;
+  font-size: 10px;
+}
+
+.signal-device-icon {
+  display: grid;
+  place-items: center;
+  border: 2px solid #fff;
+  border-radius: 50%;
+  background: #ef4444;
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.35);
+  font-size: 17px;
+}
+
 .route-panel {
   position: absolute;
   z-index: 500;

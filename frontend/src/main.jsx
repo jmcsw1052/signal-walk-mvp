@@ -128,7 +128,7 @@ function MapFocus({ point }) {
   return null;
 }
 
-function MapSignalsLoader({ onSignals }) {
+function MapSignalsLoader({ onSignals, onDevices }) {
   const map = useMap();
   useEffect(() => {
     let timer;
@@ -144,8 +144,13 @@ function MapSignalsLoader({ onSignals }) {
           const response = await fetch(`${API_BASE}/api/map/signals?${params}`);
           const data = await response.json().catch(() => ({}));
           if (active && response.ok) onSignals(data.signals ?? []);
+          const deviceParams = new URLSearchParams(params);
+          deviceParams.set("limit", "300");
+          const deviceResponse = await fetch(`${API_BASE}/api/map/signal-devices?${deviceParams}`);
+          const deviceData = await deviceResponse.json().catch(() => ({}));
+          if (active && deviceResponse.ok) onDevices(deviceData.devices ?? []);
         } catch {
-          if (active) onSignals([]);
+          if (active) { onSignals([]); onDevices([]); }
         }
       }, 400);
     };
@@ -156,7 +161,7 @@ function MapSignalsLoader({ onSignals }) {
       clearTimeout(timer);
       map.off("moveend", load);
     };
-  }, [map, onSignals]);
+  }, [map, onSignals, onDevices]);
   return null;
 }
 
@@ -193,15 +198,16 @@ function escapeHtml(value) {
   })[char]);
 }
 
-function KakaoMapView({ center, focusPoint, start, destination, routePositions, signalMarkers, onMapClick, onSignals, onLoadError }) {
+function KakaoMapView({ center, focusPoint, start, destination, routePositions, signalMarkers, deviceMarkers, onMapClick, onSignals, onDevices, onLoadError }) {
   const containerRef = React.useRef(null);
   const mapRef = React.useRef(null);
   const overlaysRef = React.useRef([]);
-  const callbacksRef = React.useRef({ onMapClick, onSignals, onLoadError });
+  const deviceInfoWindowsRef = React.useRef([]);
+  const callbacksRef = React.useRef({ onMapClick, onSignals, onDevices, onLoadError });
   const [loaded, setLoaded] = useState(false);
   const [loadError, setLoadError] = useState("");
 
-  useEffect(() => { callbacksRef.current = { onMapClick, onSignals, onLoadError }; }, [onMapClick, onSignals, onLoadError]);
+  useEffect(() => { callbacksRef.current = { onMapClick, onSignals, onDevices, onLoadError }; }, [onMapClick, onSignals, onDevices, onLoadError]);
 
   useEffect(() => {
     let active = true;
@@ -225,8 +231,13 @@ function KakaoMapView({ center, focusPoint, start, destination, routePositions, 
             const response = await fetch(`${API_BASE}/api/map/signals?${params}`);
             const data = await response.json().catch(() => ({}));
             if (active && response.ok) callbacksRef.current.onSignals(data.signals ?? []);
+            const deviceParams = new URLSearchParams(params);
+            deviceParams.set("limit", "300");
+            const deviceResponse = await fetch(`${API_BASE}/api/map/signal-devices?${deviceParams}`);
+            const deviceData = await deviceResponse.json().catch(() => ({}));
+            if (active && deviceResponse.ok) callbacksRef.current.onDevices(deviceData.devices ?? []);
           } catch {
-            if (active) callbacksRef.current.onSignals([]);
+            if (active) { callbacksRef.current.onSignals([]); callbacksRef.current.onDevices([]); }
           }
         }, 350);
       });
@@ -253,6 +264,8 @@ function KakaoMapView({ center, focusPoint, start, destination, routePositions, 
     const kakao = window.kakao;
     overlaysRef.current.forEach((overlay) => overlay.setMap(null));
     overlaysRef.current = [];
+    deviceInfoWindowsRef.current.forEach((info) => info.close());
+    deviceInfoWindowsRef.current = [];
     if (routePositions.length > 1) {
       const line = new kakao.maps.Polyline({
         path: routePositions.map(([lat, lon]) => new kakao.maps.LatLng(lat, lon)),
@@ -261,8 +274,8 @@ function KakaoMapView({ center, focusPoint, start, destination, routePositions, 
       line.setMap(map);
       overlaysRef.current.push(line);
     }
-    const addMarker = (point, title, content = null) => {
-      const marker = new kakao.maps.Marker({ position: new kakao.maps.LatLng(point[0], point[1]), title, map });
+    const addMarker = (point, title, content = null, image = null) => {
+      const marker = new kakao.maps.Marker({ position: new kakao.maps.LatLng(point[0], point[1]), title, image, map });
       overlaysRef.current.push(marker);
       if (content) {
         const info = new kakao.maps.InfoWindow({ content, removable: true });
@@ -271,6 +284,29 @@ function KakaoMapView({ center, focusPoint, start, destination, routePositions, 
     };
     if (start) addMarker(start, "출발지");
     if (destination) addMarker(destination, "목적지");
+    const intersectionImage = new kakao.maps.MarkerImage(
+      `data:image/svg+xml;charset=utf-8,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22"><circle cx="11" cy="11" r="8" fill="#2563eb" stroke="white" stroke-width="3"/></svg>')}`,
+      new kakao.maps.Size(22, 22),
+      { offset: new kakao.maps.Point(11, 11) },
+    );
+    const deviceSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="36" height="42" viewBox="0 0 36 42"><path d="M18 41S2 23 2 16a16 16 0 1 1 32 0c0 7-16 25-16 25Z" fill="#ef4444" stroke="white" stroke-width="2"/><circle cx="18" cy="12" r="3" fill="white"/><circle cx="18" cy="20" r="3" fill="#facc15"/><circle cx="18" cy="28" r="3" fill="#22c55e"/></svg>`;
+    const deviceImage = new kakao.maps.MarkerImage(
+      `data:image/svg+xml;charset=utf-8,${encodeURIComponent(deviceSvg)}`,
+      new kakao.maps.Size(36, 42),
+      { offset: new kakao.maps.Point(18, 40) },
+    );
+    for (const device of deviceMarkers) {
+      const title = device.intersectionNames || device.addresses || "잔여시간 표시 신호등";
+      const marker = new kakao.maps.Marker({
+        position: new kakao.maps.LatLng(device.lat, device.lon),
+        title: `${title} · 장치 ${device.deviceCount}대`, image: deviceImage, zIndex: 5, map,
+      });
+      overlaysRef.current.push(marker);
+      const content = `<div style="padding:10px;min-width:210px;font:13px sans-serif;color:#17202a"><b>🚦 ${escapeHtml(title)}</b><div style="margin-top:6px">잔여시간 표시 장치 ${escapeHtml(device.deviceCount)}대</div><small style="display:block;margin-top:5px;color:#64748b">관리번호: ${escapeHtml(device.managementIds || "정보 없음")}</small><small style="display:block;color:#64748b">${escapeHtml(device.districts || "")} ${escapeHtml(device.addresses || "")}</small><small style="display:block;margin-top:5px;color:#64748b">서울시 현황 자료 · 2026.02.19 기준</small></div>`;
+      const info = new kakao.maps.InfoWindow({ content, removable: true });
+      deviceInfoWindowsRef.current.push(info);
+      kakao.maps.event.addListener(marker, "click", () => info.open(map, marker));
+    }
     for (const signal of signalMarkers) {
       const entries = Object.entries(signal.pedestrianSignals ?? {}).filter(([, value]) => value.status != null || value.remainingSeconds != null);
       const rows = entries.map(([direction, value]) => {
@@ -280,10 +316,13 @@ function KakaoMapView({ center, focusPoint, start, destination, routePositions, 
       }).join("");
       const empty = entries.length ? "" : "<p>현재 수신 중인 보행신호가 없습니다.</p>";
       const content = `<div style="padding:10px;min-width:190px;font:13px sans-serif;color:#17202a"><b>${escapeHtml(signal.name || `교차로 ${signal.intersectionId}`)}</b><br><small>마커는 실제 신호등 기둥이 아니라 교차로 중심점입니다.</small>${rows}${empty}</div>`;
-      addMarker([signal.lat, signal.lon], signal.name || `교차로 ${signal.intersectionId}`, content);
+      addMarker([signal.lat, signal.lon], signal.name || `교차로 ${signal.intersectionId}`, content, intersectionImage);
     }
-    return () => overlaysRef.current.forEach((overlay) => overlay.setMap(null));
-  }, [loaded, start, destination, routePositions, signalMarkers]);
+    return () => {
+      overlaysRef.current.forEach((overlay) => overlay.setMap(null));
+      deviceInfoWindowsRef.current.forEach((info) => info.close());
+    };
+  }, [loaded, start, destination, routePositions, signalMarkers, deviceMarkers]);
 
   return <div className="kakao-map-shell">
     <div ref={containerRef} style={{ height: "100%", width: "100%" }} />
@@ -312,6 +351,7 @@ function SignalMap() {
   const [searchError, setSearchError] = useState("");
   const [focusPoint, setFocusPoint] = useState(null);
   const [mapSignals, setMapSignals] = useState([]);
+  const [signalDevices, setSignalDevices] = useState([]);
   const [useKakaoMap, setUseKakaoMap] = useState(Boolean(KAKAO_MAP_KEY));
   const [mapLoadError, setMapLoadError] = useState("");
 
@@ -416,10 +456,11 @@ function SignalMap() {
   return (
     <section className="map-card">
       <div className="map-canvas">
+        <div className="map-data-legend"><span><i className="legend-device">🚦</i>잔여시간 표시기 위치</span><span><i className="legend-intersection" />교차로 신호 정보</span><small>위치 자료 기준일 2026.02.19</small></div>
         {useKakaoMap ? <KakaoMapView
           center={center} focusPoint={focusPoint} start={start} destination={destination}
-          routePositions={routePositions} signalMarkers={signalMarkers}
-          onMapClick={handleMapClick} onSignals={setMapSignals}
+          routePositions={routePositions} signalMarkers={signalMarkers} deviceMarkers={signalDevices}
+          onMapClick={handleMapClick} onSignals={setMapSignals} onDevices={setSignalDevices}
           onLoadError={(message) => { setMapLoadError(message); setUseKakaoMap(false); }}
         /> : <MapContainer center={center} zoom={15} style={{ height: "100%", width: "100%" }}>
           <TileLayer
@@ -428,10 +469,19 @@ function SignalMap() {
           />
           <MapClickHandler onMapClick={handleMapClick} />
           <MapFocus point={focusPoint} />
-          <MapSignalsLoader onSignals={setMapSignals} />
+          <MapSignalsLoader onSignals={setMapSignals} onDevices={setSignalDevices} />
           {routePositions.length > 0 && <Polyline positions={routePositions} pathOptions={{ color: "#2563eb", weight: 6 }} />}
           {start && <Marker position={start}><Popup>출발지</Popup></Marker>}
           {destination && <Marker position={destination}><Popup>목적지</Popup></Marker>}
+          {signalDevices.map((device) => <Marker key={`${device.lat},${device.lon}`} position={[device.lat, device.lon]} icon={L.divIcon({ className: "signal-device-icon", html: "🚦", iconSize: [30, 30], iconAnchor: [15, 15] })}>
+            <Popup>
+              <strong>{device.intersectionNames || "잔여시간 표시 신호등"}</strong>
+              <br />잔여시간 표시 장치 {device.deviceCount}대
+              <br /><small>관리번호: {device.managementIds || "정보 없음"}</small>
+              <br /><small>{device.districts} {device.addresses}</small>
+              <br /><small>서울시 현황 자료 · 2026.02.19 기준</small>
+            </Popup>
+          </Marker>)}
           {signalMarkers.map((signal) => <Marker key={signal.intersectionId} position={[signal.lat, signal.lon]}>
             <Popup>
               <strong>{signal.name || `교차로 ${signal.intersectionId}`}</strong>
