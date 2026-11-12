@@ -5,7 +5,7 @@ from typing import Any, Dict
 
 import requests
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import BackgroundTasks, FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 import time
@@ -24,6 +24,7 @@ from fastapi.middleware.cors import CORSMiddleware
 load_dotenv(Path(__file__).resolve().parent / ".env", override=True)
 API_KEY = os.getenv("TDATA_API_KEY")
 KAKAO_REST_API_KEY = os.getenv("KAKAO_REST_API_KEY")
+KLID_SIGNAL_API_KEY = os.getenv("KLID_SIGNAL_API_KEY")
 
 
 # 서울 T-Data 신호제어기 신호 잔여시간 Open API
@@ -42,6 +43,10 @@ STATUS_URL = (
     "apig/apiman-gateway/"
     "tapi/v2xSignalPhaseCurrentInfo/1.0"
 )
+KLID_API_BASE_URL = "https://apis.data.go.kr/B551982/rti"
+KLID_INTERSECTION_URL = f"{KLID_API_BASE_URL}/crsrd_map_info"
+KLID_SIGNAL_URL = f"{KLID_API_BASE_URL}/tl_drct_info"
+KLID_SEOUL_CODE = "1100000000"
 INTERSECTION_CSV = Path(__file__).resolve().parent / "data" / "intersections.csv"
 SIGNAL_DEVICE_CSV = Path(__file__).resolve().parent / "data" / "remaining_time_signal_devices.csv"
 SIGNAL_DEVICE_SOURCE_DATE = "2026-02-19"
@@ -110,6 +115,305 @@ GREEN_SIGNAL_STATUSES = {
     "permissive-Movement-Allowed",
     "protected-Movement-Allowed",
 }
+
+# Shadow mode compares sources in a background task and never changes user responses.
+SHADOW_COLLECTION_INTERVAL_SECONDS = 600
+SHADOW_PAGE_SIZE = 1000
+SHADOW_MAX_PAGES = 5
+SHADOW_REQUEST_TIMEOUT_SECONDS = 4
+SHADOW_INTERSECTION_MATCH_RADIUS_M = 75
+shadow_collection_lock = threading.Lock()
+shadow_last_scheduled_at = 0.0
+shadow_comparison_lock = threading.Lock()
+shadow_comparison_stats = {}
+
+
+
+
+def _nested_api_items(data):
+    """Extract list/single-item shapes used by data.go.kr JSON envelopes."""
+    if isinstance(data, list):
+        return [item for item in data if isinstance(item, dict)]
+    if not isinstance(data, dict):
+        return []
+    for key in ("response", "body", "items", "item", "data", "result"):
+        if key not in data:
+            continue
+        value = data[key]
+        if key == "item" and isinstance(value, dict):
+            return [value]
+        found = _nested_api_items(value)
+        if found:
+            return found
+    if any(key in data for key in ("crsrdId", "crsrd_id", "itstId", "itst_id")):
+        return [data]
+    return []
+
+
+def _nested_total_count(data):
+    if isinstance(data, dict):
+        for key in ("totalCount", "total_count", "totalcount"):
+            value = data.get(key)
+            try:
+                if value is not None:
+                    return max(0, int(value))
+            except (TypeError, ValueError):
+                pass
+        for key in ("response", "body", "items", "result"):
+            if key in data:
+                found = _nested_total_count(data[key])
+                if found is not None:
+                    return found
+    return None
+
+
+def _first_present(item, keys):
+    for key in keys:
+        if key in item and item[key] not in (None, ""):
+            return item[key], key
+    return None, None
+
+
+def _as_finite_number(value):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+SHADOW_SIGNAL_DIRECTIONS = {
+    "north": "nt", "east": "et", "south": "st", "west": "wt",
+    "northeast": "ne", "southeast": "se", "southwest": "sw", "northwest": "nw",
+}
+
+
+def normalize_national_signal_item(item):
+    """Normalize pedestrian fields without allowing national data into routing."""
+    if not isinstance(item, dict):
+        return None
+    intersection_id, _ = _first_present(item, (
+        "crsrdId", "crsrd_id", "itstId", "itst_id", "intersectionId", "intersection_id",
+    ))
+    if intersection_id is None:
+        return None
+    signals = {}
+    for direction, prefix in SHADOW_SIGNAL_DIRECTIONS.items():
+        status, _ = _first_present(item, (
+            f"{prefix}PdsgStatNm", f"{prefix}PdsgSttusNm", f"{prefix}PdsgSttsNm",
+            f"{prefix}PdsgStatusNm", f"{prefix}PedestrianSignalStatus",
+        ))
+        remaining, remaining_key = _first_present(item, (
+            f"{prefix}PdsgRmdrCs", f"{prefix}PdsgRmndCs",
+            f"{prefix}PdsgRmdrSec", f"{prefix}PdsgRemainSec",
+            f"{prefix}PedestrianSignalRemainingSeconds",
+        ))
+        seconds = None
+        numeric = _as_finite_number(remaining)
+        if numeric is not None and numeric >= 0:
+            key_lower = (remaining_key or "").casefold()
+            if key_lower.endswith(("rmdrcs", "rmndcs", "remainingcs")):
+                seconds = to_seconds(remaining)
+            elif key_lower.endswith(("sec", "seconds")) or "remainingseconds" in key_lower:
+                seconds = numeric
+        signals[direction] = {"status": status, "remainingSeconds": seconds}
+    return {"intersectionId": str(intersection_id), "pedestrianSignals": signals}
+
+
+def _canonical_signal_status(value):
+    if value is None:
+        return None
+    value = " ".join(str(value).casefold().split())
+    if not value:
+        return None
+    if value in {status.casefold() for status in GREEN_SIGNAL_STATUSES}:
+        return "green"
+    if any(token in value for token in ("stop", "remain", "red", "정지", "대기")):
+        return "red"
+    if any(token in value for token in ("allowed", "green", "진행", "가능")):
+        return "green"
+    return value
+
+
+def _extract_map_intersection(item):
+    intersection_id, _ = _first_present(item, (
+        "crsrdId", "crsrd_id", "itstId", "itst_id", "intersectionId", "intersection_id",
+    ))
+    lat, _ = _first_present(item, (
+        "lat", "latitude", "crsrdLat", "crsrd_lat", "itstLat", "mapCtptIntLat",
+    ))
+    lon, _ = _first_present(item, (
+        "lon", "lng", "longitude", "lot", "crsrdLon", "crsrdLot",
+        "crsrd_lon", "crsrd_lot", "itstLon", "mapCtptIntLot",
+    ))
+    lat_number, lon_number = _as_finite_number(lat), _as_finite_number(lon)
+    if intersection_id is None or lat_number is None or lon_number is None:
+        return None
+    if not (-90 <= lat_number <= 90 and -180 <= lon_number <= 180):
+        return None
+    return {"intersectionId": str(intersection_id), "lat": lat_number, "lon": lon_number}
+
+
+def _fetch_national_pages(url, page_size=SHADOW_PAGE_SIZE):
+    """Fetch a bounded Seoul snapshot without logging service keys or raw payloads."""
+    records = []
+    seen_pages = set()
+    total_count = None
+    for page in range(1, SHADOW_MAX_PAGES + 1):
+        response = requests.get(
+            url,
+            params={
+                "serviceKey": KLID_SIGNAL_API_KEY,
+                "pageNo": page,
+                "numOfRows": page_size,
+                "type": "json",
+                "stdgCd": KLID_SEOUL_CODE,
+            },
+            timeout=SHADOW_REQUEST_TIMEOUT_SECONDS,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        page_items = _nested_api_items(payload)
+        if not page_items:
+            break
+        fingerprint = tuple(
+            str(_first_present(item, ("crsrdId", "crsrd_id", "itstId", "itst_id"))[0])
+            for item in page_items[:8]
+        )
+        if fingerprint in seen_pages:
+            break
+        seen_pages.add(fingerprint)
+        records.extend(page_items)
+        if total_count is None:
+            total_count = _nested_total_count(payload)
+        if total_count is not None and len(records) >= total_count:
+            break
+        if len(page_items) < page_size and total_count is None:
+            break
+    return records
+
+
+def _match_national_signal(sample, national_by_id, national_map):
+    identifier = str(sample["intersection"]["intersectionId"])
+    if identifier in national_by_id:
+        return national_by_id[identifier], "id"
+    crossing = sample["intersection"]
+    nearest = None
+    for record in national_map:
+        distance = haversine_m(
+            crossing["lat"], crossing["lon"], record["lat"], record["lon"]
+        )
+        if nearest is None or distance < nearest[0]:
+            nearest = (distance, record["intersectionId"])
+    if nearest and nearest[0] <= SHADOW_INTERSECTION_MATCH_RADIUS_M:
+        return national_by_id.get(nearest[1]), "coordinate"
+    return None, None
+
+
+def compare_signal_sources(samples, national_map_items, national_signal_items):
+    """Return aggregate-only comparison statistics; never alters source samples."""
+    national_map = [
+        result for item in national_map_items
+        if (result := _extract_map_intersection(item)) is not None
+    ]
+    national_by_id = {}
+    for item in national_signal_items:
+        normalized = normalize_national_signal_item(item)
+        if normalized:
+            national_by_id[normalized["intersectionId"]] = normalized
+
+    matched = coordinate_matched = comparable_status = matching_status = 0
+    comparable_time = 0
+    absolute_time_differences = []
+    live_samples = [item for item in samples if item.get("source") == "live"]
+    for sample in live_samples:
+        national, method = _match_national_signal(sample, national_by_id, national_map)
+        if not national:
+            continue
+        matched += 1
+        coordinate_matched += method == "coordinate"
+        for direction, tdata_signal in sample.get("signals", {}).items():
+            klid_signal = national["pedestrianSignals"].get(direction, {})
+            tdata_status = _canonical_signal_status(tdata_signal.get("status"))
+            klid_status = _canonical_signal_status(klid_signal.get("status"))
+            if tdata_status is not None and klid_status is not None:
+                comparable_status += 1
+                matching_status += tdata_status == klid_status
+            tdata_remaining = _as_finite_number(tdata_signal.get("remainingSeconds"))
+            klid_remaining = _as_finite_number(klid_signal.get("remainingSeconds"))
+            if tdata_remaining is not None and klid_remaining is not None:
+                comparable_time += 1
+                absolute_time_differences.append(abs(tdata_remaining - klid_remaining))
+
+    return {
+        "sampledIntersections": len(live_samples),
+        "matchedIntersections": matched,
+        "coordinateMatchedIntersections": coordinate_matched,
+        "comparableDirections": comparable_status,
+        "matchingStatuses": matching_status,
+        "comparableRemainingTimes": comparable_time,
+        "meanAbsoluteRemainingDifferenceSeconds": (
+            round(sum(absolute_time_differences) / comparable_time, 3)
+            if comparable_time else None
+        ),
+        "regionCode": KLID_SEOUL_CODE,
+    }
+
+
+def collect_national_signal_shadow(samples):
+    """Run best-effort source comparison after the user response has already been sent."""
+    if not KLID_SIGNAL_API_KEY or not samples:
+        return
+    started = time.monotonic()
+    try:
+        map_items = _fetch_national_pages(KLID_INTERSECTION_URL)
+        signal_items = _fetch_national_pages(KLID_SIGNAL_URL)
+        stats = compare_signal_sources(samples, map_items, signal_items)
+        stats["mapRows"] = len(map_items)
+        stats["signalRows"] = len(signal_items)
+        stats["durationMs"] = round((time.monotonic() - started) * 1000)
+        with shadow_comparison_lock:
+            shadow_comparison_stats.clear()
+            shadow_comparison_stats.update(stats)
+        logger.info(
+            "signal shadow comparison region=%s sampled=%d matched=%d coordinate_matched=%d "
+            "status_pairs=%d status_matches=%d time_pairs=%d mean_abs_time_diff_s=%s "
+            "map_rows=%d signal_rows=%d duration_ms=%d",
+            stats["regionCode"], stats["sampledIntersections"], stats["matchedIntersections"],
+            stats["coordinateMatchedIntersections"], stats["comparableDirections"],
+            stats["matchingStatuses"], stats["comparableRemainingTimes"],
+            stats["meanAbsoluteRemainingDifferenceSeconds"], stats["mapRows"],
+            stats["signalRows"], stats["durationMs"],
+        )
+    except requests.exceptions.Timeout:
+        logger.warning("signal shadow comparison failed stage=upstream error=timeout")
+    except requests.exceptions.RequestException as exc:
+        logger.warning(
+            "signal shadow comparison failed stage=upstream error=%s",
+            type(exc).__name__,
+        )
+    except (ValueError, TypeError) as exc:
+        logger.warning(
+            "signal shadow comparison failed stage=normalize error=%s",
+            type(exc).__name__,
+        )
+
+
+def queue_signal_shadow_comparison(background_tasks, samples):
+    """Rate-limited scheduling; user-facing request data is not changed."""
+    global shadow_last_scheduled_at
+    if not KLID_SIGNAL_API_KEY:
+        return False
+    live_samples = [sample for sample in samples if sample.get("source") == "live"]
+    if not live_samples:
+        return False
+    now = time.monotonic()
+    with shadow_collection_lock:
+        if now - shadow_last_scheduled_at < SHADOW_COLLECTION_INTERVAL_SECONDS:
+            return False
+        shadow_last_scheduled_at = now
+    background_tasks.add_task(collect_national_signal_shadow, deepcopy(live_samples))
+    return True
 
 
 app.add_middleware(
@@ -590,12 +894,20 @@ def search_intersections(query: str, limit: int = 20):
 
 
 @app.get("/api/map/signals")
-def map_signals(lat: float, lon: float, radius_m: float = 700, limit: int = 6):
+def map_signals(background_tasks: BackgroundTasks, lat: float, lon: float, radius_m: float = 700, limit: int = 6):
     """지도 중심 주변 교차로와 방향별 실시간 보행신호를 가져옵니다."""
     nearby = nearby_intersections(lat, lon, radius_m, limit)
     signals = []
+    shadow_samples = []
     for crossing in nearby["intersections"]:
         source, directions, observed_at = get_route_signal_estimate(crossing)
+        if source == "live":
+            shadow_samples.append({
+                "intersection": crossing,
+                "source": source,
+                "signals": directions,
+                "observedAt": observed_at,
+            })
         current_remaining = [
             value["remainingSeconds"] for value in directions.values()
             if value.get("remainingSeconds") is not None
@@ -607,7 +919,9 @@ def map_signals(lat: float, lon: float, radius_m: float = 700, limit: int = 6):
             "observedAt": observed_at,
             "pedestrianSignals": directions,
         })
-    return {"count": len(signals), "signals": signals, "dataSource": nearby["dataSource"]}
+    result = {"count": len(signals), "signals": signals, "dataSource": nearby["dataSource"]}
+    queue_signal_shadow_comparison(background_tasks, shadow_samples)
+    return result
 
 
 @app.get("/api/map/signal-devices")
@@ -709,7 +1023,7 @@ def fetch_kakao_walk_candidate(route_mode, start_lat, start_lon, end_lat, end_lo
 
 
 @app.get("/api/route")
-def pedestrian_route(start_lat: float, start_lon: float, end_lat: float, end_lon: float, mode: str = "time", walking_speed_mps: float = 1.2):
+def pedestrian_route(background_tasks: BackgroundTasks, start_lat: float, start_lon: float, end_lat: float, end_lon: float, mode: str = "time", walking_speed_mps: float = 1.2):
     """카카오 도보 경로 후보에 T-Data 보행신호 대기 추정치를 더해 반환합니다."""
     for lat, lon in ((start_lat, start_lon), (end_lat, end_lon)):
         if not (-90 <= lat <= 90 and -180 <= lon <= 180):
@@ -752,6 +1066,7 @@ def pedestrian_route(start_lat: float, start_lon: float, end_lat: float, end_lon
     candidates = []
     all_intersections = load_intersections()
     route_signatures = set()
+    shadow_samples = {}
     for route_mode, data in route_responses:
         route = data.get("route") or {}
         if data.get("status") != "OK" or not route:
@@ -777,6 +1092,13 @@ def pedestrian_route(start_lat: float, start_lon: float, end_lat: float, end_lon
         for crossing in route_signals:
             progress = crossing["routeProgressMeters"]
             source, directions, observed_at = get_route_signal_estimate(crossing)
+            if source == "live":
+                shadow_samples.setdefault(str(crossing["intersectionId"]), {
+                    "intersection": crossing,
+                    "source": source,
+                    "signals": directions,
+                    "observedAt": observed_at,
+                })
             sample_age = max(0.0, time.time() - observed_at)
             eta_seconds = progress / walking_speed_mps
             wait, direction, status, remaining, message = predict_signal_wait(
@@ -838,7 +1160,7 @@ def pedestrian_route(start_lat: float, start_lon: float, end_lat: float, end_lon
         selected["signalWaitSeconds"] = None
         selected["estimatedTotalSeconds"] = selected["walkingSeconds"]
     selected_mode = "distance" if mode == "distance" else "estimatedTotalTime"
-    return {
+    response = {
         "success": True,
         "mode": selected_mode,
         "selectedRoute": selected,
@@ -857,6 +1179,8 @@ def pedestrian_route(start_lat: float, start_lon: float, end_lat: float, end_lon
         "signalDataAvailable": any(candidate["liveSignalCount"] > 0 for candidate in candidates),
         "routeProvider": "Kakao Walk",
     }
+    queue_signal_shadow_comparison(background_tasks, list(shadow_samples.values()))
+    return response
 
 
 @app.get("/api/transit-route")
