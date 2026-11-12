@@ -12,5 +12,7 @@ services:
         sync: false
       - key: KAKAO_REST_API_KEY
         sync: false
+      - key: KLID_SIGNAL_API_KEY
+        sync: false
       - key: VITE_KAKAO_MAP_KEY
         sync: false
