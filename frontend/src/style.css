@@ -1344,3 +1344,46 @@ a:focus-visible {
     transition-duration: 0.01ms !important;
   }
 }
+
+
+.location-control {
+  position: absolute;
+  z-index: 460;
+  right: 18px;
+  bottom: 46px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  max-width: min(360px, calc(100vw - 28px));
+}
+.locate-button {
+  display: inline-flex;
+  min-height: 44px;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 0 16px;
+  border: 1px solid #dbe5f2;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.97);
+  color: #245fc6;
+  font-size: 13px;
+  font-weight: 800;
+  box-shadow: 0 5px 18px rgba(31, 47, 76, 0.17);
+  backdrop-filter: blur(10px);
+}
+.locate-button span { font-size: 21px; line-height: 1; }
+.locate-button:hover:not(:disabled) { border-color: #9dbcf2; background: #f6f9ff; }
+.locate-button:disabled { cursor: wait; opacity: 0.75; }
+.location-message {
+  max-width: 100%;
+  padding: 9px 12px;
+  border: 1px solid #dce6f3;
+  border-radius: 11px;
+  background: rgba(255, 255, 255, 0.96);
+  color: #42536d;
+  font-size: 11px;
+  line-height: 1.5;
+  box-shadow: 0 3px 12px rgba(31, 47, 76, 0.1);
+}

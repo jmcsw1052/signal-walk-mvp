@@ -15,6 +15,7 @@ import {
   MapContainer,
   TileLayer,
   Marker,
+  Circle,
   Popup,
   Polyline,
   useMapEvents,
@@ -198,7 +199,7 @@ function escapeHtml(value) {
   })[char]);
 }
 
-function KakaoMapView({ center, focusPoint, start, destination, routePositions, signalMarkers, deviceMarkers, onMapClick, onSignals, onDevices, onLoadError }) {
+function KakaoMapView({ center, focusPoint, start, destination, currentLocation, routePositions, signalMarkers, deviceMarkers, onMapClick, onSignals, onDevices, onLoadError }) {
   const containerRef = React.useRef(null);
   const mapRef = React.useRef(null);
   const overlaysRef = React.useRef([]);
@@ -282,8 +283,18 @@ function KakaoMapView({ center, focusPoint, start, destination, routePositions, 
         kakao.maps.event.addListener(marker, "click", () => info.open(map, marker));
       }
     };
-    if (start) addMarker(start, "출발지");
+    if (start && !currentLocation) addMarker(start, "출발지");
     if (destination) addMarker(destination, "목적지");
+    if (currentLocation) {
+      const position = new kakao.maps.LatLng(currentLocation.lat, currentLocation.lng);
+      const accuracy = new kakao.maps.Circle({
+        center: position, radius: Math.max(10, Number(currentLocation.accuracy) || 25),
+        strokeWeight: 2, strokeColor: "#2563eb", strokeOpacity: 0.75,
+        fillColor: "#3b82f6", fillOpacity: 0.12, map,
+      });
+      overlaysRef.current.push(accuracy);
+      overlaysRef.current.push(new kakao.maps.Marker({ position, title: "현재 위치 (GPS)", map }));
+    }
     const intersectionImage = new kakao.maps.MarkerImage(
       `data:image/svg+xml;charset=utf-8,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22"><circle cx="11" cy="11" r="8" fill="#2563eb" stroke="white" stroke-width="3"/></svg>')}`,
       new kakao.maps.Size(22, 22),
@@ -322,7 +333,7 @@ function KakaoMapView({ center, focusPoint, start, destination, routePositions, 
       overlaysRef.current.forEach((overlay) => overlay.setMap(null));
       deviceInfoWindowsRef.current.forEach((info) => info.close());
     };
-  }, [loaded, start, destination, routePositions, signalMarkers, deviceMarkers]);
+  }, [loaded, start, destination, currentLocation, routePositions, signalMarkers, deviceMarkers]);
 
   return <div className="kakao-map-shell">
     <div ref={containerRef} style={{ height: "100%", width: "100%" }} />
@@ -350,6 +361,9 @@ function SignalMap() {
   const [searchLoading, setSearchLoading] = useState(false);
   const [searchError, setSearchError] = useState("");
   const [focusPoint, setFocusPoint] = useState(null);
+  const [currentLocation, setCurrentLocation] = useState(null);
+  const [locationLoading, setLocationLoading] = useState(false);
+  const [locationMessage, setLocationMessage] = useState("");
   const [mapSignals, setMapSignals] = useState([]);
   const [signalDevices, setSignalDevices] = useState([]);
   const [useKakaoMap, setUseKakaoMap] = useState(Boolean(KAKAO_MAP_KEY));
@@ -448,6 +462,37 @@ function SignalMap() {
     }
   }
 
+  function locateMe() {
+    if (!navigator.geolocation) {
+      setLocationMessage("이 브라우저는 위치 정보를 지원하지 않습니다.");
+      return;
+    }
+    setLocationLoading(true);
+    setLocationMessage("현재 위치를 확인하고 있어요…");
+    navigator.geolocation.getCurrentPosition(
+      (position) => {
+        const { latitude, longitude, accuracy } = position.coords;
+        setCurrentLocation({ lat: latitude, lng: longitude, accuracy });
+        setStart([latitude, longitude]);
+        setSelecting("destination");
+        setSearchTarget("destination");
+        setFocusPoint([latitude, longitude]);
+        setLocationMessage(`현재 위치를 출발지로 설정했어요 (정확도 약 ${Math.round(accuracy)}m)`);
+        setLocationLoading(false);
+      },
+      (error) => {
+        const message = error.code === 1
+          ? "위치 권한이 꺼져 있어요. 브라우저 주소창의 위치 권한을 허용해 주세요."
+          : error.code === 2
+            ? "현재 위치를 확인할 수 없어요. GPS나 네트워크 연결을 확인해 주세요."
+            : "위치 확인 시간이 초과됐어요. 다시 눌러 주세요.";
+        setLocationMessage(message);
+        setLocationLoading(false);
+      },
+      { enableHighAccuracy: true, timeout: 15000, maximumAge: 10000 },
+    );
+  }
+
   const chosen = travelMode === "transit" ? routeResult?.routes?.[transitRouteIndex] : routeResult?.selectedRoute;
   const routeCoordinates = chosen?.geometry?.coordinates ?? chosen?.geometry ?? [];
   const routePositions = routeCoordinates.map(([lon, lat]) => [lat, lon]);
@@ -458,7 +503,7 @@ function SignalMap() {
       <div className="map-canvas">
         <div className="map-data-legend"><span><i className="legend-device">🚦</i>잔여시간 표시기 위치</span><span><i className="legend-intersection" />교차로 신호 정보</span><small>위치 자료 기준일 2026.02.19</small></div>
         {useKakaoMap ? <KakaoMapView
-          center={center} focusPoint={focusPoint} start={start} destination={destination}
+          center={center} focusPoint={focusPoint} start={start} destination={destination} currentLocation={currentLocation}
           routePositions={routePositions} signalMarkers={signalMarkers} deviceMarkers={signalDevices}
           onMapClick={handleMapClick} onSignals={setMapSignals} onDevices={setSignalDevices}
           onLoadError={(message) => { setMapLoadError(message); setUseKakaoMap(false); }}
@@ -471,8 +516,12 @@ function SignalMap() {
           <MapFocus point={focusPoint} />
           <MapSignalsLoader onSignals={setMapSignals} onDevices={setSignalDevices} />
           {routePositions.length > 0 && <Polyline positions={routePositions} pathOptions={{ color: "#2563eb", weight: 6 }} />}
-          {start && <Marker position={start}><Popup>출발지</Popup></Marker>}
+          {start && !currentLocation && <Marker position={start}><Popup>출발지</Popup></Marker>}
           {destination && <Marker position={destination}><Popup>목적지</Popup></Marker>}
+          {currentLocation && <>
+            <Circle center={[currentLocation.lat, currentLocation.lng]} radius={Math.max(10, currentLocation.accuracy || 25)} pathOptions={{ color: "#2563eb", fillColor: "#3b82f6", fillOpacity: 0.12, weight: 2 }} />
+            <Marker position={[currentLocation.lat, currentLocation.lng]}><Popup>현재 위치 (GPS)<br />정확도 약 {Math.round(currentLocation.accuracy)}m</Popup></Marker>
+          </>}
           {signalDevices.map((device) => <Marker key={`${device.lat},${device.lon}`} position={[device.lat, device.lon]} icon={L.divIcon({ className: "signal-device-icon", html: "🚦", iconSize: [30, 30], iconAnchor: [15, 15] })}>
             <Popup>
               <strong>{device.intersectionNames || "잔여시간 표시 신호등"}</strong>
@@ -498,6 +547,12 @@ function SignalMap() {
             </Popup>
           </Marker>)}
         </MapContainer>}
+      </div>
+      <div className="location-control">
+        <button type="button" className="locate-button" onClick={locateMe} disabled={locationLoading} aria-label="현재 위치를 출발지로 설정">
+          <span aria-hidden="true">◎</span>{locationLoading ? "위치 확인 중…" : "내 위치"}
+        </button>
+        {locationMessage && <div className="location-message" role="status">{locationMessage}</div>}
       </div>
       <aside className={`route-panel ${panelCollapsed ? "is-collapsed" : ""}`}>
         <button
