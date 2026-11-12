@@ -203,6 +203,36 @@ class NationalSignalShadowTests(unittest.TestCase):
         self.assertEqual(result["dataSource"], "KLID nationwide API")
         self.assertEqual(result["intersections"][0]["intersectionId"], "22")
 
+    def test_national_map_loader_queries_each_jurisdiction_code(self):
+        codes = ("1100000000", "2600000000")
+
+        def fake_fetch(url, region_code=None, max_pages=None, **kwargs):
+            return [{
+                "stdgCd": region_code,
+                "lclgvNm": "서울특별시" if region_code == codes[0] else "부산광역시",
+                "crsrdId": region_code[-2:],
+                "crsrdNm": "교차로",
+                "mapCtptIntLat": "37.5" if region_code == codes[0] else "35.1",
+                "mapCtptIntLot": "127.0" if region_code == codes[0] else "129.0",
+            }]
+
+        with patch.object(service, "KLID_SIGNAL_API_KEY", "test-service-key"), patch.object(service, "NATIONAL_REGION_CODES", codes), patch.object(service, "national_map_cache", {"timestamp": 0.0, "records": None}), patch.object(service, "_fetch_national_pages", side_effect=fake_fetch) as fetch:
+            records = service.load_national_intersections()
+        self.assertEqual({row["regionCode"] for row in records}, set(codes))
+        self.assertEqual(fetch.call_count, 2)
+
+    def test_national_signal_snapshot_requests_the_selected_region(self):
+        response = [{
+            "stdgCd": "2600000000",
+            "crsrdId": "55",
+            "ntPdsgSttsNm": "stop-And-Remain",
+            "ntPdsgRmndCs": "85",
+        }]
+        with patch.object(service, "KLID_SIGNAL_API_KEY", "test-service-key"), patch.object(service, "national_signal_cache", {}), patch.object(service, "_fetch_national_pages", return_value=response) as fetch:
+            snapshot = service.load_national_signal_snapshot("2600000000")
+        self.assertEqual(fetch.call_args.kwargs["region_code"], "2600000000")
+        self.assertIn(("2600000000", "55"), snapshot["byIntersection"])
+
 
 if __name__ == "__main__":
     unittest.main()
