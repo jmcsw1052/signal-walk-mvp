@@ -144,7 +144,7 @@ class NationalSignalShadowTests(unittest.TestCase):
         response.json.return_value = {
             "response": {"body": {"totalCount": 1, "items": {"item": [{"crsrdId": "9"}]}}}
         }
-        with patch.object(service, "KLID_SIGNAL_API_KEY", "test-service-key"), \\
+        with patch.object(service, "KLID_SIGNAL_API_KEY", "test-service-key"), \
              patch.object(service.requests, "get", return_value=response) as get:
             rows = service._fetch_national_pages(
                 "https://example.test/map", page_size=10, region_code=None, max_pages=1
@@ -184,7 +184,7 @@ class NationalSignalShadowTests(unittest.TestCase):
             "byId": {},
             "observedAt": 1234.0,
         }
-        with patch.object(service, "load_national_signal_snapshot", return_value=snapshot), \\
+        with patch.object(service, "load_national_signal_snapshot", return_value=snapshot), \
              patch.object(service, "route_signal_cache", {}):
             result = service.get_route_signal_estimate({
                 "intersectionId": "22",
