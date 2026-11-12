@@ -140,7 +140,7 @@ NATIONAL_REGION_CODES = (
 )
 national_map_lock = threading.Lock()
 national_signal_lock = threading.Lock()
-national_map_cache = {"timestamp": 0.0, "records": None}
+national_map_cache = {"timestamp": 0.0, "records": None, "availableRegions": None}
 national_signal_cache = {}
 
 
@@ -586,6 +586,7 @@ def load_national_intersections():
             return cached_records
 
         records_by_key = {}
+        available_regions = set()
         failed_regions = []
         with ThreadPoolExecutor(max_workers=5) as executor:
             futures = {
@@ -615,15 +616,20 @@ def load_national_intersections():
                         record["regionCode"] = region_code
                     key = (record["regionCode"], record["intersectionId"])
                     records_by_key[key] = record
+                    available_regions.add(record["regionCode"])
 
         records = list(records_by_key.values())
         if not records:
             logger.warning("national intersection map returned no usable records")
             return cached_records
-        national_map_cache.update({"timestamp": now, "records": records})
+        national_map_cache.update({
+            "timestamp": now,
+            "records": records,
+            "availableRegions": frozenset(available_regions),
+        })
         logger.info(
-            "national intersection map refreshed records=%d regions=%d failed_regions=%d",
-            len(records), len({row["regionCode"] for row in records}), len(failed_regions),
+            "national intersection map refreshed records=%d available_regions=%d failed_regions=%d",
+            len(records), len(available_regions), len(failed_regions),
         )
         return records
 
@@ -633,6 +639,15 @@ def load_national_signal_snapshot(region_code=None):
     if not KLID_SIGNAL_API_KEY:
         return None
     region_key = str(region_code) if region_code else None
+    # Map rows are the source of truth for jurisdictions that currently publish data.
+    # Avoid a second API call for a region that returned no usable map records.
+    if region_key:
+        load_national_intersections()
+        with national_map_lock:
+            available_regions = national_map_cache.get("availableRegions")
+        if available_regions is not None and region_key not in available_regions:
+            logger.info("national signal snapshot skipped unavailable_region=%s", region_key)
+            return None
     now = time.monotonic()
     with national_signal_lock:
         cached_snapshot = national_signal_cache.get(region_key)
