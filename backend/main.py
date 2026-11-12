@@ -127,6 +127,15 @@ shadow_last_scheduled_at = 0.0
 shadow_comparison_lock = threading.Lock()
 shadow_comparison_stats = {}
 
+# The national map changes rarely; live signal snapshots refresh more often.
+NATIONAL_MAP_CACHE_TTL_SECONDS = 6 * 60 * 60
+NATIONAL_SIGNAL_CACHE_TTL_SECONDS = 180
+NATIONAL_DATA_MAX_PAGES = 20
+national_map_lock = threading.Lock()
+national_signal_lock = threading.Lock()
+national_map_cache = {"timestamp": 0.0, "records": None}
+national_signal_cache = {"timestamp": 0.0, "observedAt": None, "byIntersection": None, "byId": None}
+
 
 
 
@@ -217,7 +226,12 @@ def normalize_national_signal_item(item):
             elif key_lower.endswith(("sec", "seconds")) or "remainingseconds" in key_lower:
                 seconds = numeric
         signals[direction] = {"status": status, "remainingSeconds": seconds}
-    return {"intersectionId": str(intersection_id), "pedestrianSignals": signals}
+    region_code, _ = _first_present(item, ("stdgCd", "stdg_cd", "regionCode", "region_code"))
+    return {
+        "intersectionId": str(intersection_id),
+        "regionCode": str(region_code) if region_code is not None else None,
+        "pedestrianSignals": signals,
+    }
 
 
 def _canonical_signal_status(value):
@@ -251,24 +265,41 @@ def _extract_map_intersection(item):
         return None
     if not (-90 <= lat_number <= 90 and -180 <= lon_number <= 180):
         return None
-    return {"intersectionId": str(intersection_id), "lat": lat_number, "lon": lon_number}
+    name, _ = _first_present(item, ("crsrdNm", "crsrd_nm", "itstNm", "name", "intersectionName"))
+    region_code, _ = _first_present(item, ("stdgCd", "stdg_cd", "regionCode", "region_code"))
+    region_name, _ = _first_present(item, ("lclgvNm", "lclgv_nm", "regionName", "region_name"))
+    return {
+        "intersectionId": str(intersection_id),
+        "name": str(name) if name is not None else "",
+        "lat": lat_number,
+        "lon": lon_number,
+        "regionCode": str(region_code) if region_code is not None else None,
+        "regionName": str(region_name) if region_name is not None else None,
+    }
 
 
-def _fetch_national_pages(url, page_size=SHADOW_PAGE_SIZE):
-    """Fetch a bounded Seoul snapshot without logging service keys or raw payloads."""
+def _fetch_national_pages(
+    url,
+    page_size=SHADOW_PAGE_SIZE,
+    region_code=KLID_SEOUL_CODE,
+    max_pages=SHADOW_MAX_PAGES,
+):
+    """Fetch paginated national API rows; omit stdgCd to request all regions."""
     records = []
     seen_pages = set()
     total_count = None
-    for page in range(1, SHADOW_MAX_PAGES + 1):
+    for page in range(1, max_pages + 1):
+        params = {
+            "serviceKey": KLID_SIGNAL_API_KEY,
+            "pageNo": page,
+            "numOfRows": page_size,
+            "type": "json",
+        }
+        if region_code is not None:
+            params["stdgCd"] = region_code
         response = requests.get(
             url,
-            params={
-                "serviceKey": KLID_SIGNAL_API_KEY,
-                "pageNo": page,
-                "numOfRows": page_size,
-                "type": "json",
-                "stdgCd": KLID_SEOUL_CODE,
-            },
+            params=params,
             timeout=SHADOW_REQUEST_TIMEOUT_SECONDS,
         )
         response.raise_for_status()
@@ -277,7 +308,10 @@ def _fetch_national_pages(url, page_size=SHADOW_PAGE_SIZE):
         if not page_items:
             break
         fingerprint = tuple(
-            str(_first_present(item, ("crsrdId", "crsrd_id", "itstId", "itst_id"))[0])
+            (
+                str(_first_present(item, ("stdgCd", "stdg_cd", "regionCode", "region_code"))[0] or ""),
+                str(_first_present(item, ("crsrdId", "crsrd_id", "itstId", "itst_id"))[0] or ""),
+            )
             for item in page_items[:8]
         )
         if fingerprint in seen_pages:
@@ -534,9 +568,88 @@ def extract_items(data: Any):
     return []
 
 
-@lru_cache(maxsize=1)
+def load_national_intersections():
+    """Load and cache nationwide intersection coordinates from the KLID API."""
+    if not KLID_SIGNAL_API_KEY:
+        return None
+    now = time.monotonic()
+    with national_map_lock:
+        cached_records = national_map_cache.get("records")
+        if cached_records is not None and now - national_map_cache["timestamp"] < NATIONAL_MAP_CACHE_TTL_SECONDS:
+            return cached_records
+        try:
+            items = _fetch_national_pages(
+                KLID_INTERSECTION_URL,
+                region_code=None,
+                max_pages=NATIONAL_DATA_MAX_PAGES,
+            )
+        except (requests.exceptions.RequestException, ValueError, TypeError) as exc:
+            logger.warning("national intersection map request failed error=%s", type(exc).__name__)
+            return cached_records
+        records = []
+        for item in items:
+            record = _extract_map_intersection(item)
+            if record and record["name"]:
+                records.append(record)
+        if not records:
+            logger.warning("national intersection map returned no usable records")
+            return cached_records
+        national_map_cache.update({"timestamp": now, "records": records})
+        logger.info("national intersection map refreshed records=%d", len(records))
+        return records
+
+
+def load_national_signal_snapshot():
+    """Load a short-lived nationwide pedestrian-signal snapshot keyed by region and ID."""
+    if not KLID_SIGNAL_API_KEY:
+        return None
+    now = time.monotonic()
+    with national_signal_lock:
+        cached_rows = national_signal_cache.get("byIntersection")
+        if cached_rows is not None and now - national_signal_cache["timestamp"] < NATIONAL_SIGNAL_CACHE_TTL_SECONDS:
+            return national_signal_cache
+        try:
+            items = _fetch_national_pages(
+                KLID_SIGNAL_URL,
+                region_code=None,
+                max_pages=NATIONAL_DATA_MAX_PAGES,
+            )
+        except (requests.exceptions.RequestException, ValueError, TypeError) as exc:
+            logger.warning("national signal snapshot request failed error=%s", type(exc).__name__)
+            return national_signal_cache if cached_rows is not None else None
+        by_intersection = {}
+        id_candidates = {}
+        for item in items:
+            normalized = normalize_national_signal_item(item)
+            if not normalized:
+                continue
+            key = (normalized.get("regionCode") or "", normalized["intersectionId"])
+            by_intersection[key] = normalized
+            id_candidates.setdefault(normalized["intersectionId"], []).append(normalized)
+        if not by_intersection:
+            logger.warning("national signal snapshot returned no usable records")
+            return national_signal_cache if cached_rows is not None else None
+        by_id = {
+            identifier: rows[0]
+            for identifier, rows in id_candidates.items()
+            if len(rows) == 1
+        }
+        snapshot = {
+            "timestamp": now,
+            "observedAt": time.time(),
+            "byIntersection": by_intersection,
+            "byId": by_id,
+        }
+        national_signal_cache.update(snapshot)
+        logger.info("national signal snapshot refreshed records=%d", len(by_intersection))
+        return national_signal_cache
+
+
 def load_intersections():
-    """T-Data 공개 교차로 CSV의 ID/좌표를 메모리에 읽습니다."""
+    """Use nationwide live map records when available, retaining the Seoul CSV fallback."""
+    national_records = load_national_intersections()
+    if national_records is not None:
+        return national_records
     if not INTERSECTION_CSV.exists():
         return []
     records = []
@@ -554,6 +667,8 @@ def load_intersections():
                 "name": row.get("itstNm"),
                 "lat": lat,
                 "lon": lon,
+                "regionCode": KLID_SEOUL_CODE,
+                "regionName": "서울특별시",
             })
     return records
 
@@ -770,17 +885,36 @@ def estimated_signal_wait(item):
 
 def get_route_signal_estimate(crossing):
     intersection_id = str(crossing["intersectionId"])
-    cached = route_signal_cache.get(intersection_id)
+    region_code = str(crossing.get("regionCode") or "")
+    cache_key = f"{region_code}:{intersection_id}"
+    cached = route_signal_cache.get(cache_key)
     if cached and time.time() - cached["timestamp"] < ROUTE_SIGNAL_CACHE_TTL:
         return cached["source"], deepcopy(cached["signals"]), cached["observedAt"]
 
     source = "fallback"
-    direction_prefixes = {
-        "north": "nt", "south": "st", "east": "et", "west": "wt",
-        "northeast": "ne", "northwest": "nw", "southeast": "se", "southwest": "sw",
-    }
     signals = {}
-    if API_KEY:
+    national_snapshot = load_national_signal_snapshot()
+    if national_snapshot:
+        national_item = national_snapshot["byIntersection"].get((region_code, intersection_id))
+        if national_item is None:
+            national_item = national_snapshot["byId"].get(intersection_id)
+        if national_item is not None:
+            signals = deepcopy(national_item["pedestrianSignals"])
+            if any(value.get("remainingSeconds") is not None or value.get("status") for value in signals.values()):
+                source = "live"
+                observed_at = national_snapshot["observedAt"]
+                route_signal_cache[cache_key] = {
+                    "timestamp": time.time(), "observedAt": observed_at,
+                    "source": source, "signals": signals,
+                }
+                return source, deepcopy(signals), observed_at
+
+    # T-Data remains a fallback for the Seoul-only CSV and when the national API is unavailable.
+    if API_KEY and region_code in ("", KLID_SEOUL_CODE):
+        direction_prefixes = {
+            "north": "nt", "south": "st", "east": "et", "west": "wt",
+            "northeast": "ne", "northwest": "nw", "southeast": "se", "southwest": "sw",
+        }
         params = {
             "apikey": API_KEY,
             "type": "json",
@@ -813,7 +947,7 @@ def get_route_signal_estimate(crossing):
             record_integration("tdata", request_started, False, "invalid_json")
 
     observed_at = time.time()
-    route_signal_cache[intersection_id] = {
+    route_signal_cache[cache_key] = {
         "timestamp": observed_at, "observedAt": observed_at,
         "source": source, "signals": signals,
     }
@@ -863,13 +997,16 @@ def nearby_intersections(lat: float, lon: float, radius_m: float = 800, limit: i
         raise HTTPException(status_code=422, detail="좌표 범위가 올바르지 않습니다.")
     if radius_m <= 0 or radius_m > 5000 or limit <= 0 or limit > 100:
         raise HTTPException(status_code=422, detail="검색 반경 또는 개수 범위가 올바르지 않습니다.")
+    national_records = load_national_intersections()
+    records = national_records if national_records is not None else load_intersections()
+    data_source = "KLID nationwide API" if national_records is not None else "T-Data CSV"
     nearby = []
-    for item in load_intersections():
+    for item in records:
         distance = haversine_m(lat, lon, item["lat"], item["lon"])
         if distance <= radius_m:
             nearby.append({**item, "distanceMeters": round(distance)})
     nearby.sort(key=lambda item: item["distanceMeters"])
-    return {"count": min(len(nearby), limit), "intersections": nearby[:limit], "dataSource": "T-Data CSV"}
+    return {"count": min(len(nearby), limit), "intersections": nearby[:limit], "dataSource": data_source}
 
 
 @app.get("/api/intersections/search")
@@ -881,8 +1018,11 @@ def search_intersections(query: str, limit: int = 20):
     if limit < 1 or limit > 50:
         raise HTTPException(status_code=422, detail="검색 결과 개수는 1~50 사이여야 합니다.")
 
+    national_records = load_national_intersections()
+    records = national_records if national_records is not None else load_intersections()
+    data_source = "KLID nationwide API" if national_records is not None else "T-Data CSV"
     matches = [
-        crossing for crossing in load_intersections()
+        crossing for crossing in records
         if crossing.get("name") and normalized_query in crossing["name"].casefold()
     ]
     matches.sort(key=lambda crossing: (
@@ -890,7 +1030,7 @@ def search_intersections(query: str, limit: int = 20):
         not crossing["name"].casefold().startswith(normalized_query),
         crossing["name"].casefold(),
     ))
-    return {"count": min(len(matches), limit), "intersections": matches[:limit], "dataSource": "T-Data CSV"}
+    return {"count": min(len(matches), limit), "intersections": matches[:limit], "dataSource": data_source}
 
 
 @app.get("/api/map/signals")
@@ -920,7 +1060,6 @@ def map_signals(background_tasks: BackgroundTasks, lat: float, lon: float, radiu
             "pedestrianSignals": directions,
         })
     result = {"count": len(signals), "signals": signals, "dataSource": nearby["dataSource"]}
-    queue_signal_shadow_comparison(background_tasks, shadow_samples)
     return result
 
 
@@ -1179,7 +1318,6 @@ def pedestrian_route(background_tasks: BackgroundTasks, start_lat: float, start_
         "signalDataAvailable": any(candidate["liveSignalCount"] > 0 for candidate in candidates),
         "routeProvider": "Kakao Walk",
     }
-    queue_signal_shadow_comparison(background_tasks, list(shadow_samples.values()))
     return response
 
 
