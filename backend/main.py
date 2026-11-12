@@ -131,10 +131,17 @@ shadow_comparison_stats = {}
 NATIONAL_MAP_CACHE_TTL_SECONDS = 6 * 60 * 60
 NATIONAL_SIGNAL_CACHE_TTL_SECONDS = 180
 NATIONAL_DATA_MAX_PAGES = 10
+NATIONAL_REGION_CODES = (
+    "1100000000", "2600000000", "2700000000", "2800000000",
+    "2900000000", "3000000000", "3100000000", "3600000000",
+    "4100000000", "4200000000", "4300000000", "4400000000",
+    "4500000000", "4600000000", "4700000000", "4800000000",
+    "5000000000",
+)
 national_map_lock = threading.Lock()
 national_signal_lock = threading.Lock()
 national_map_cache = {"timestamp": 0.0, "records": None}
-national_signal_cache = {"timestamp": 0.0, "observedAt": None, "byIntersection": None, "byId": None}
+national_signal_cache = {}
 
 
 
@@ -569,7 +576,7 @@ def extract_items(data: Any):
 
 
 def load_national_intersections():
-    """Load and cache nationwide intersection coordinates from the KLID API."""
+    """Load each top-level jurisdiction explicitly; an omitted code defaults to Seoul."""
     if not KLID_SIGNAL_API_KEY:
         return None
     now = time.monotonic()
@@ -577,58 +584,86 @@ def load_national_intersections():
         cached_records = national_map_cache.get("records")
         if cached_records is not None and now - national_map_cache["timestamp"] < NATIONAL_MAP_CACHE_TTL_SECONDS:
             return cached_records
-        try:
-            items = _fetch_national_pages(
-                KLID_INTERSECTION_URL,
-                region_code=None,
-                max_pages=NATIONAL_DATA_MAX_PAGES,
-            )
-        except (requests.exceptions.RequestException, ValueError, TypeError) as exc:
-            logger.warning("national intersection map request failed error=%s", type(exc).__name__)
-            return cached_records
-        records = []
-        for item in items:
-            record = _extract_map_intersection(item)
-            if record and record["name"]:
-                records.append(record)
+
+        records_by_key = {}
+        failed_regions = []
+        with ThreadPoolExecutor(max_workers=5) as executor:
+            futures = {
+                region_code: executor.submit(
+                    _fetch_national_pages,
+                    KLID_INTERSECTION_URL,
+                    region_code=region_code,
+                    max_pages=NATIONAL_DATA_MAX_PAGES,
+                )
+                for region_code in NATIONAL_REGION_CODES
+            }
+            for region_code, future in futures.items():
+                try:
+                    items = future.result()
+                except (requests.exceptions.RequestException, ValueError, TypeError) as exc:
+                    failed_regions.append(region_code)
+                    logger.warning(
+                        "national intersection map request failed region=%s error=%s",
+                        region_code, type(exc).__name__,
+                    )
+                    continue
+                for item in items:
+                    record = _extract_map_intersection(item)
+                    if not record or not record["name"]:
+                        continue
+                    if not record["regionCode"]:
+                        record["regionCode"] = region_code
+                    key = (record["regionCode"], record["intersectionId"])
+                    records_by_key[key] = record
+
+        records = list(records_by_key.values())
         if not records:
             logger.warning("national intersection map returned no usable records")
             return cached_records
         national_map_cache.update({"timestamp": now, "records": records})
-        logger.info("national intersection map refreshed records=%d", len(records))
+        logger.info(
+            "national intersection map refreshed records=%d regions=%d failed_regions=%d",
+            len(records), len({row["regionCode"] for row in records}), len(failed_regions),
+        )
         return records
 
 
-def load_national_signal_snapshot():
-    """Load a short-lived nationwide pedestrian-signal snapshot keyed by region and ID."""
+def load_national_signal_snapshot(region_code=None):
+    """Load a short-lived pedestrian-signal snapshot for one jurisdiction."""
     if not KLID_SIGNAL_API_KEY:
         return None
+    region_key = str(region_code) if region_code else None
     now = time.monotonic()
     with national_signal_lock:
-        cached_rows = national_signal_cache.get("byIntersection")
-        if cached_rows is not None and now - national_signal_cache["timestamp"] < NATIONAL_SIGNAL_CACHE_TTL_SECONDS:
-            return national_signal_cache
+        cached_snapshot = national_signal_cache.get(region_key)
+        if cached_snapshot and now - cached_snapshot["timestamp"] < NATIONAL_SIGNAL_CACHE_TTL_SECONDS:
+            return cached_snapshot
         try:
             items = _fetch_national_pages(
                 KLID_SIGNAL_URL,
-                region_code=None,
+                region_code=region_key,
                 max_pages=NATIONAL_DATA_MAX_PAGES,
             )
         except (requests.exceptions.RequestException, ValueError, TypeError) as exc:
-            logger.warning("national signal snapshot request failed error=%s", type(exc).__name__)
-            return national_signal_cache if cached_rows is not None else None
+            logger.warning(
+                "national signal snapshot request failed region=%s error=%s",
+                region_key or "all", type(exc).__name__,
+            )
+            return cached_snapshot
         by_intersection = {}
         id_candidates = {}
         for item in items:
             normalized = normalize_national_signal_item(item)
             if not normalized:
                 continue
+            if not normalized["regionCode"] and region_key:
+                normalized["regionCode"] = region_key
             key = (normalized.get("regionCode") or "", normalized["intersectionId"])
             by_intersection[key] = normalized
             id_candidates.setdefault(normalized["intersectionId"], []).append(normalized)
         if not by_intersection:
-            logger.warning("national signal snapshot returned no usable records")
-            return national_signal_cache if cached_rows is not None else None
+            logger.warning("national signal snapshot returned no usable records region=%s", region_key or "all")
+            return cached_snapshot
         by_id = {
             identifier: rows[0]
             for identifier, rows in id_candidates.items()
@@ -640,9 +675,8 @@ def load_national_signal_snapshot():
             "byIntersection": by_intersection,
             "byId": by_id,
         }
-        national_signal_cache.update(snapshot)
-        logger.info("national signal snapshot refreshed records=%d", len(by_intersection))
-        return national_signal_cache
+        national_signal_cache[region_key] = snapshot
+        return snapshot
 
 
 def load_intersections():
@@ -893,7 +927,7 @@ def get_route_signal_estimate(crossing):
 
     source = "fallback"
     signals = {}
-    national_snapshot = load_national_signal_snapshot()
+    national_snapshot = load_national_signal_snapshot(region_code or None)
     if national_snapshot:
         national_item = national_snapshot["byIntersection"].get((region_code, intersection_id))
         if national_item is None:
