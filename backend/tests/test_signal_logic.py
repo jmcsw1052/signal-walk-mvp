@@ -138,5 +138,71 @@ class NationalSignalShadowTests(unittest.TestCase):
         self.assertNotIn("shadow", repr(health).casefold())
 
 
+    def test_nationwide_fetch_omits_region_filter(self):
+        response = Mock()
+        response.raise_for_status.return_value = None
+        response.json.return_value = {
+            "response": {"body": {"totalCount": 1, "items": {"item": [{"crsrdId": "9"}]}}}
+        }
+        with patch.object(service, "KLID_SIGNAL_API_KEY", "test-service-key"), \\
+             patch.object(service.requests, "get", return_value=response) as get:
+            rows = service._fetch_national_pages(
+                "https://example.test/map", page_size=10, region_code=None, max_pages=1
+            )
+        self.assertEqual(rows[0]["crsrdId"], "9")
+        self.assertNotIn("stdgCd", get.call_args.kwargs["params"])
+        self.assertEqual(get.call_args.kwargs["params"]["serviceKey"], "test-service-key")
+
+    def test_normalizes_national_map_name_coordinates_and_region(self):
+        record = service._extract_map_intersection({
+            "stdgCd": "4100000000",
+            "lclgvNm": "경기도",
+            "crsrdId": "22",
+            "crsrdNm": "수원역사거리",
+            "mapCtptIntLat": "37.2665",
+            "mapCtptIntLot": "127.0001",
+        })
+        self.assertEqual(record, {
+            "intersectionId": "22",
+            "name": "수원역사거리",
+            "lat": 37.2665,
+            "lon": 127.0001,
+            "regionCode": "4100000000",
+            "regionName": "경기도",
+        })
+
+    def test_route_signal_estimate_uses_national_snapshot_by_region_and_id(self):
+        directions = {
+            "north": {"status": "stop-And-Remain", "remainingSeconds": 8.5},
+        }
+        snapshot = {
+            "byIntersection": {("4100000000", "22"): {
+                "intersectionId": "22",
+                "regionCode": "4100000000",
+                "pedestrianSignals": directions,
+            }},
+            "byId": {},
+            "observedAt": 1234.0,
+        }
+        with patch.object(service, "load_national_signal_snapshot", return_value=snapshot), \\
+             patch.object(service, "route_signal_cache", {}):
+            result = service.get_route_signal_estimate({
+                "intersectionId": "22",
+                "regionCode": "4100000000",
+            })
+        self.assertEqual(result, ("live", directions, 1234.0))
+
+    def test_nearby_intersections_prefers_nationwide_map_snapshot(self):
+        national_rows = [{
+            "intersectionId": "22", "name": "수원역사거리",
+            "lat": 37.2665, "lon": 127.0001,
+            "regionCode": "4100000000", "regionName": "경기도",
+        }]
+        with patch.object(service, "load_national_intersections", return_value=national_rows):
+            result = service.nearby_intersections(37.2665, 127.0001, radius_m=100, limit=4)
+        self.assertEqual(result["dataSource"], "KLID nationwide API")
+        self.assertEqual(result["intersections"][0]["intersectionId"], "22")
+
+
 if __name__ == "__main__":
     unittest.main()
