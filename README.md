@@ -4,7 +4,7 @@
 - React 기반 웹 화면
 - FastAPI 기반 서버
 - 서울 T-Data 실시간 신호 API 연결
-- - 방향별 보행신호 상태/잔여시간을 서비스용 JSON으로 정규화
+- 방향별 보행신호 상태/잔여시간을 서비스 JSON으로 정규화
 - API 키는 `.env`로 관리
 
 ## 실행 방법
@@ -62,13 +62,21 @@ npm run dev
 웹:
 http://localhost:5173
 
-## 테스트
-웹 화면에서 교차로 ID를 입력하고 조회합니다.
+## 테스트와 CI
 
-API 직접 테스트:
-```text
-http://127.0.0.1:8001/api/signal/1537
+백엔드 단위 테스트:
+```bash
+python -m unittest discover -s backend/tests -t . -v
 ```
+
+프론트엔드 빌드:
+```bash
+cd frontend
+npm ci
+npm run build
+```
+
+GitHub Actions는 push와 pull request마다 위 백엔드 테스트와 프론트엔드 빌드를 실행합니다.
 
 ## 주의
 - API 키를 GitHub 등에 올리지 마세요.
@@ -82,21 +90,21 @@ http://127.0.0.1:8001/api/signal/1537
 
 ## 경로 및 신호 데이터 메모
 
-- 교차로 좌표 데이터: `backend/data/intersections.csv` (T-Data 공개 교차로 MAP CSV, 2024-11-14 파일)
-- C-ITS 보조 지도 자료: `backend/data/v2xLaneMapInformation.csv`, `backend/data/v2xSignalConnectionMapInformation.csv`, `backend/data/v2xNodeMapInformation.csv` (2024-10 공개 CSV)
-- 경로 API: `GET /api/route?start_lat=37.56&start_lon=126.97&end_lat=37.57&end_lon=126.98&mode=time`
-- 지도 주변 신호 API: `GET /api/map/signals?lat=37.56&lon=126.97&radius_m=700&limit=4`
-- 장소 검색 API: `GET /api/places/search?query=서울시청` (Kakao Local 기반)
-- 교차로 이름 검색 API: `GET /api/intersections/search?query=서울역` (T-Data CSV 로컬 검색)
-- 대중교통 경로 API: `GET /api/transit-route?start_lat=37.56&start_lon=126.97&end_lat=37.57&end_lon=126.98` (Kakao REST API)
-- 장소 검색은 검색어를 Kakao Local API로 전달하고, 같은 검색어는 로컬에서 24시간 캐시합니다.
-- `mode=distance`는 Kakao Walk의 `SHORTEST` 경로를 사용합니다. `mode=time`은 Kakao의 넓은 길 우선/최단/편안한 길 결과에 예상 신호 대기를 더해 비교합니다.
-- T-Data API에서 현재 신호 잔여시간은 0.1초 단위로 받아오며 5분간 캐시합니다. 방향별 횡단보도 연결은 아직 하지 않아 교차로의 사용 가능한 보행 잔여시간 중 가장 작은 값을 대표값으로 사용합니다.
-- 현재 API 정보가 없으면 교차로당 30초를 임시 추정치로 씁니다. 화면에서도 참고용 추정치임을 알립니다.
-- 지도에서는 중심점 기준 가까운 교차로 4곳과 방향별 보행신호 상태/잔여시간을 표시합니다. 현재 T-Data 교차로 좌표는 교차로 중심 좌표라 실제 신호등 기둥 좌표로 오해하지 않도록 팝업에 안내합니다.
-- 선택된 경로의 교차로 후보는 지도 좌표 CSV와 경로 선형의 근접성(약 35m)으로 찾습니다. 보행신호 방향을 보행 경로와 완전히 매칭하는 로직은 아직 없어 경로별 대기 합계는 참고 추정치입니다.
-- T-Data 통합 신호·잔여시간 API는 현재 프로젝트 키로 HTTP 404를 반환하여 사용하지 않습니다. 현재 승인된 잔여시간 및 신호 상태 API를 각각 조회하고 5분 캐시합니다.
-- T-Data의 `교차로 Map 정보` OpenAPI는 현재 프로젝트 키 요청에서 HTTP 404를 반환했습니다. 공개 CSV 파일을 대신 사용합니다. CSV가 갱신되면 해당 파일을 다시 내려받아 교체해야 합니다.
+- 교차로 좌표: `backend/data/intersections.csv` (T-Data 공개 교차로 지도 자료).
+- 잔여시간 표시 장치 위치: `backend/data/remaining_time_signal_devices.csv` (서울시 현황 자료, 2026-02-19 기준). 모든 보행 신호등이 아니라 잔여시간 표시 장치가 있는 위치만 포함합니다. 원본 좌표계는 명확히 확인되지 않아 WGS84 변환 위치는 근사치입니다.
+- 도보 경로: Kakao Walk API. `mode=distance`는 최단거리, `mode=time`은 경로 후보와 신호 대기 추정치를 비교합니다.
+- T-Data 통합 신호 API는 방향별 잔여시간을 0.1초 단위로 제공합니다. 앱은 최근 값을 15초 캐시합니다.
+- 경로상의 교차로 후보는 경로 중심선 35m 이내의 교차로 중심점을 기준으로 매칭합니다. 보행자가 실제 건너는 위치와 횡단 방향이 연결되어 있지 않습니다.
+- 따라서 실시간 값이 있어도 신뢰도는 낮음으로 표시합니다. 데이터가 없거나 오래된 값은 매우 낮음으로 구분하며, 방향 연결이 없는 후보를 신호 대기 0초로 오인해 시간 최적 경로로 선택하지 않습니다.
+- 아직 실제 통행 관측값을 수집해 오차를 보정하지 않았습니다. 표시 시간은 검증된 도착 보장이 아닌 참고 추정입니다.
+- `GET /api/route`: 도보 경로 후보와 신호 추정. 일부 Kakao 후보 요청이 실패하면 성공한 후보를 반환하고 실패 모드·소요시간도 응답에 포함합니다.
+- `GET /api/map/signals`: 지도 중심 인근의 교차로 신호정보.
+- `GET /api/map/signal-devices`: 지도에 표시할 잔여시간 표시 장치 위치.
+- `GET /api/places/search?query=서울시청`: Kakao 장소 검색.
+- `GET /api/intersections/search?query=서울역`: 로컬 교차로 이름 검색.
+- `GET /api/transit-route`: Kakao 대중교통 경로.
+- `GET /api/health`: 프로세스 상태, 키 설정 여부, 현재 프로세스가 마지막으로 관측한 T-Data/Kakao 연동 결과를 반환합니다. 외부 API에 매번 새 probe를 보내지는 않으며, 진단 기록은 프로세스 재시작 뒤 보존되지 않습니다.
+- 지도 기본 경로는 카카오 지도를 사용합니다. Leaflet 대체 지도와 관련 코드는 카카오 지도를 사용할 수 없을 때만 지연 로딩합니다.
 
 ## 실행 주소
 

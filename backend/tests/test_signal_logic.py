@@ -110,10 +110,30 @@ class ExternalFailureTests(unittest.TestCase):
             result = service.search_kakao_places("signal-walk-empty-check")
         self.assertEqual(result["results"], [])
 
+    def test_kakao_walk_timeout_is_isolated_to_one_candidate(self):
+        with patch.object(service.requests, "get", side_effect=service.requests.exceptions.Timeout()):
+            result = service.fetch_kakao_walk_candidate(
+                "BROAD_FIRST", 37.5, 127.0, 37.6, 127.1, "test-key"
+            )
+        self.assertIsNone(result["data"])
+        self.assertEqual(result["failure"], "timeout")
+        self.assertGreaterEqual(result["durationMs"], 0)
+
     def test_invalid_coordinates_are_rejected_before_external_calls(self):
         with self.assertRaises(HTTPException) as error:
             service.nearby_intersections(91, 126.9)
         self.assertEqual(error.exception.status_code, 422)
+
+
+    def test_health_does_not_return_api_key_values(self):
+        secret = "never-return-this-key"
+        with patch.object(service, "API_KEY", secret), patch.object(
+            service, "KAKAO_REST_API_KEY", secret
+        ):
+            response = service.health()
+        serialized = repr(response)
+        self.assertNotIn(secret, serialized)
+        self.assertIn("integrations", response)
 
 
 if __name__ == "__main__":

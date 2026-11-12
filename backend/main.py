@@ -13,6 +13,9 @@ from copy import deepcopy
 import csv
 import math
 import threading
+import logging
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from functools import lru_cache
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -48,6 +51,42 @@ geocode_cache = {}
 geocode_lock = threading.Lock()
 last_geocode_request = 0.0
 
+def record_integration(name, started_at, success, error_type=None):
+    """메모리 내 최소 외부 연동 관측값을 기록합니다. 입력/좌표/키는 기록하지 않습니다."""
+    now = datetime.now(timezone.utc).isoformat()
+    duration_ms = round((time.monotonic() - started_at) * 1000)
+    with integration_state_lock:
+        previous = integration_state.get(name, {})
+        integration_state[name] = {
+            "status": "ok" if success else "error",
+            "lastCallAt": now,
+            "lastSuccessAt": now if success else previous.get("lastSuccessAt"),
+            "lastFailureAt": previous.get("lastFailureAt") if success else now,
+            "lastErrorType": previous.get("lastErrorType") if success else error_type,
+            "lastDurationMs": duration_ms,
+        }
+
+
+def integration_health(name, configured):
+    if not configured:
+        return {
+            "configured": False, "status": "not_configured",
+            "lastCallAt": None, "lastSuccessAt": None, "lastFailureAt": None,
+            "lastErrorType": None, "lastDurationMs": None,
+        }
+    with integration_state_lock:
+        state = dict(integration_state.get(name, {}))
+    return {
+        "configured": True,
+        "status": state.pop("status", "unknown"),
+        "lastCallAt": state.get("lastCallAt"),
+        "lastSuccessAt": state.get("lastSuccessAt"),
+        "lastFailureAt": state.get("lastFailureAt"),
+        "lastErrorType": state.get("lastErrorType"),
+        "lastDurationMs": state.get("lastDurationMs"),
+    }
+
+
 app = FastAPI(
     title="Signal Walk API",
     description="서울시 실시간 신호정보를 이용한 보행 최단시간 서비스",
@@ -64,6 +103,9 @@ ROUTE_SIGNAL_CACHE_TTL = 15
 LIVE_SIGNAL_FRESHNESS_SECONDS = 30
 ROUTE_SIGNAL_MATCH_RADIUS_M = 35
 FALLBACK_SIGNAL_WAIT_SECONDS = 30
+logger = logging.getLogger("signal_walk")
+integration_state_lock = threading.Lock()
+integration_state = {}
 GREEN_SIGNAL_STATUSES = {
     "permissive-Movement-Allowed",
     "protected-Movement-Allowed",
@@ -355,6 +397,7 @@ def search_kakao_places(query: str):
     if cached and time.time() - cached["timestamp"] < 86400:
         return {"query": normalized_query, "results": deepcopy(cached["results"]), "cached": True}
 
+    request_started = time.monotonic()
     try:
         response = requests.get(
             "https://dapi.kakao.com/v2/local/search/keyword.json",
@@ -363,18 +406,24 @@ def search_kakao_places(query: str):
             timeout=10,
         )
         if response.status_code in (401, 403):
+            record_integration("kakao_places", request_started, False, "authentication")
             raise HTTPException(status_code=502, detail="카카오 장소 검색 인증에 실패했습니다. REST API 키와 Kakao Local 사용 설정을 확인해 주세요.")
         if response.status_code == 429:
+            record_integration("kakao_places", request_started, False, "rate_limit")
             raise HTTPException(status_code=503, detail="카카오 장소 검색 요청 한도에 도달했습니다. 잠시 후 다시 시도해 주세요.")
         response.raise_for_status()
         data = response.json()
+        record_integration("kakao_places", request_started, True)
     except HTTPException:
         raise
     except requests.exceptions.Timeout:
+        record_integration("kakao_places", request_started, False, "timeout")
         raise HTTPException(status_code=504, detail="카카오 장소 검색 응답 시간이 초과되었습니다.")
     except requests.exceptions.RequestException as exc:
+        record_integration("kakao_places", request_started, False, "upstream_error")
         raise HTTPException(status_code=502, detail=f"카카오 장소 검색 연결 실패: {type(exc).__name__}")
     except ValueError:
+        record_integration("kakao_places", request_started, False, "invalid_json")
         raise HTTPException(status_code=502, detail="카카오 장소 검색 응답을 해석할 수 없습니다.")
 
     results = []
@@ -435,6 +484,7 @@ def get_route_signal_estimate(crossing):
             "numOfRows": 10,
             "itstId": intersection_id,
         }
+        request_started = time.monotonic()
         try:
             signal_response = requests.get(FUSION_URL, params=params, timeout=5)
             if signal_response.ok:
@@ -448,8 +498,15 @@ def get_route_signal_estimate(crossing):
                         }
                     if any(value["remainingSeconds"] is not None or value["status"] for value in signals.values()):
                         source = "live"
-        except (requests.exceptions.RequestException, ValueError):
-            pass
+                record_integration("tdata", request_started, source == "live", None if source == "live" else "empty_signal_data")
+            else:
+                record_integration("tdata", request_started, False, f"http_{signal_response.status_code}")
+        except requests.exceptions.Timeout:
+            record_integration("tdata", request_started, False, "timeout")
+        except requests.exceptions.RequestException:
+            record_integration("tdata", request_started, False, "upstream_error")
+        except ValueError:
+            record_integration("tdata", request_started, False, "invalid_json")
 
     observed_at = time.time()
     route_signal_cache[intersection_id] = {
@@ -613,6 +670,44 @@ def select_route_candidate(candidates, mode):
     return min(candidates, key=lambda item: item["walkingSeconds"]), "walking_time_no_live_signal"
 
 
+def fetch_kakao_walk_candidate(route_mode, start_lat, start_lon, end_lat, end_lon, api_key):
+    """경로 후보 한 건을 조회해 실패를 격리하고, 좌표 없는 진단값만 반환합니다."""
+    started_at = time.monotonic()
+    data, failure = None, None
+    try:
+        response = requests.get(
+            KAKAO_WALK_URL,
+            headers={"Authorization": f"KakaoAK {api_key}"},
+            params={
+                "start_x": start_lon, "start_y": start_lat,
+                "end_x": end_lon, "end_y": end_lat,
+                "input_coord": "WGS84", "output_coord": "WGS84",
+                "route_mode": route_mode,
+            },
+            timeout=20,
+        )
+        if response.status_code in (401, 403):
+            failure = "authentication"
+        elif response.status_code == 429:
+            failure = "rate_limit"
+        else:
+            response.raise_for_status()
+            data = response.json()
+    except requests.exceptions.Timeout:
+        failure = "timeout"
+    except requests.exceptions.RequestException:
+        failure = "upstream_error"
+    except ValueError:
+        failure = "invalid_json"
+    record_integration("kakao_walk", started_at, failure is None, failure)
+    duration_ms = round((time.monotonic() - started_at) * 1000)
+    if failure:
+        logger.warning("kakao_walk mode=%s outcome=%s duration_ms=%s", route_mode, failure, duration_ms)
+    else:
+        logger.info("kakao_walk mode=%s outcome=ok duration_ms=%s", route_mode, duration_ms)
+    return {"routeMode": route_mode, "data": data, "failure": failure, "durationMs": duration_ms}
+
+
 @app.get("/api/route")
 def pedestrian_route(start_lat: float, start_lon: float, end_lat: float, end_lon: float, mode: str = "time", walking_speed_mps: float = 1.2):
     """카카오 도보 경로 후보에 T-Data 보행신호 대기 추정치를 더해 반환합니다."""
@@ -629,34 +724,30 @@ def pedestrian_route(start_lat: float, start_lon: float, end_lat: float, end_lon
     # Kakao Walk returns one route per route_mode. For distance, request the
     # shortest mode; for signal-aware time, compare distinct available modes.
     route_modes = ["SHORTEST"] if mode == "distance" else ["BROAD_FIRST", "SHORTEST", "ACCESSIBLE"]
-    route_responses = []
-    for route_mode in route_modes:
-        try:
-            response = requests.get(
-                KAKAO_WALK_URL,
-                headers={"Authorization": f"KakaoAK {KAKAO_REST_API_KEY}"},
-                params={
-                    "start_x": start_lon, "start_y": start_lat,
-                    "end_x": end_lon, "end_y": end_lat,
-                    "input_coord": "WGS84", "output_coord": "WGS84",
-                    "route_mode": route_mode,
-                },
-                timeout=20,
-            )
-            if response.status_code in (401, 403):
-                raise HTTPException(status_code=502, detail="카카오 도보 경로 인증에 실패했습니다. REST API 키와 카카오맵 API 사용 설정을 확인해 주세요.")
-            if response.status_code == 429:
-                raise HTTPException(status_code=503, detail="카카오 도보 경로 요청 한도에 도달했습니다. 잠시 후 다시 시도해 주세요.")
-            response.raise_for_status()
-            route_responses.append((route_mode, response.json()))
-        except HTTPException:
-            raise
-        except requests.exceptions.Timeout:
+    with ThreadPoolExecutor(max_workers=len(route_modes)) as executor:
+        route_attempts = list(executor.map(
+            lambda route_mode: fetch_kakao_walk_candidate(
+                route_mode, start_lat, start_lon, end_lat, end_lon, KAKAO_REST_API_KEY
+            ),
+            route_modes,
+        ))
+    if any(attempt["failure"] == "authentication" for attempt in route_attempts):
+        raise HTTPException(status_code=502, detail="카카오 도보 경로 인증에 실패했습니다. REST API 키와 카카오맵 API 사용 설정을 확인해 주세요.")
+    route_responses = [
+        (attempt["routeMode"], attempt["data"])
+        for attempt in route_attempts if attempt["data"] is not None
+    ]
+    candidate_failures = [
+        {"routeMode": attempt["routeMode"], "reason": attempt["failure"], "durationMs": attempt["durationMs"]}
+        for attempt in route_attempts if attempt["failure"]
+    ]
+    if not route_responses:
+        failures = {attempt["failure"] for attempt in route_attempts}
+        if failures == {"rate_limit"}:
+            raise HTTPException(status_code=503, detail="카카오 도보 경로 요청 한도에 도달했습니다. 잠시 후 다시 시도해 주세요.")
+        if failures == {"timeout"}:
             raise HTTPException(status_code=504, detail="카카오 도보 경로 응답 시간이 초과되었습니다.")
-        except requests.exceptions.RequestException as exc:
-            raise HTTPException(status_code=502, detail=f"카카오 도보 경로 서비스를 연결할 수 없습니다: {type(exc).__name__}")
-        except ValueError:
-            raise HTTPException(status_code=502, detail="카카오 도보 경로 응답을 해석할 수 없습니다.")
+        raise HTTPException(status_code=502, detail="카카오 도보 경로 후보를 모두 불러오지 못했습니다.")
 
     candidates = []
     all_intersections = load_intersections()
@@ -743,6 +834,9 @@ def pedestrian_route(start_lat: float, start_lon: float, end_lat: float, end_lon
 
     selected, selection_basis = select_route_candidate(candidates, mode)
     selected = {**selected, "selectionBasis": selection_basis}
+    if selection_basis == "walking_time_no_live_signal":
+        selected["signalWaitSeconds"] = None
+        selected["estimatedTotalSeconds"] = selected["walkingSeconds"]
     selected_mode = "distance" if mode == "distance" else "estimatedTotalTime"
     return {
         "success": True,
@@ -754,6 +848,12 @@ def pedestrian_route(start_lat: float, start_lon: float, end_lat: float, end_lon
         "signalEstimateConfidence": selected["signalEstimateConfidence"],
         "signalEstimateLabel": selected["signalEstimateLabel"],
         "selectionBasis": selection_basis,
+        "candidateFailures": candidate_failures,
+        "candidateDiagnostics": [
+            {"routeMode": attempt["routeMode"], "durationMs": attempt["durationMs"],
+             "status": "ok" if attempt["failure"] is None else attempt["failure"]}
+            for attempt in route_attempts
+        ],
         "signalDataAvailable": any(candidate["liveSignalCount"] > 0 for candidate in candidates),
         "routeProvider": "Kakao Walk",
     }
@@ -771,6 +871,7 @@ def transit_route(start_lat: float, start_lon: float, end_lat: float, end_lon: f
             detail="대중교통 경로를 사용하려면 backend/.env의 KAKAO_REST_API_KEY를 설정하고 백엔드를 다시 시작해 주세요.",
         )
 
+    request_started = time.monotonic()
     try:
         response = requests.get(
             "https://dapi.kakao.com/v2/routing/publictraffic",
@@ -783,8 +884,10 @@ def transit_route(start_lat: float, start_lon: float, end_lat: float, end_lon: f
             timeout=20,
         )
         if response.status_code == 401:
+            record_integration("kakao_transit", request_started, False, "authentication")
             raise HTTPException(status_code=502, detail="카카오 REST API 키가 올바른지 확인해 주세요.")
         if response.status_code == 403:
+            record_integration("kakao_transit", request_started, False, "forbidden")
             try:
                 kakao_error = response.json()
             except ValueError:
@@ -796,14 +899,21 @@ def transit_route(start_lat: float, start_lon: float, end_lat: float, end_lon: f
                 detail = "카카오맵 API가 비활성 상태이거나 호출 권한이 없습니다. 카카오 앱의 사용 설정과 REST API 키 상태를 확인해 주세요."
             raise HTTPException(status_code=502, detail=detail)
         if response.status_code == 429:
+            record_integration("kakao_transit", request_started, False, "rate_limit")
             raise HTTPException(status_code=503, detail="카카오 대중교통 API 호출 한도에 도달했습니다. 잠시 후 다시 시도해 주세요.")
         response.raise_for_status()
         data = response.json()
+        record_integration("kakao_transit", request_started, True)
     except HTTPException:
         raise
+    except requests.exceptions.Timeout:
+        record_integration("kakao_transit", request_started, False, "timeout")
+        raise HTTPException(status_code=502, detail="카카오 대중교통 경로 서비스 응답 시간이 초과되었습니다.")
     except requests.exceptions.RequestException as exc:
+        record_integration("kakao_transit", request_started, False, "upstream_error")
         raise HTTPException(status_code=502, detail=f"카카오 대중교통 경로 서비스를 연결할 수 없습니다: {type(exc).__name__}")
     except ValueError:
+        record_integration("kakao_transit", request_started, False, "invalid_json")
         raise HTTPException(status_code=502, detail="카카오 대중교통 경로 응답을 해석할 수 없습니다.")
 
     if data.get("status") != "OK":
@@ -865,10 +975,21 @@ def transit_route(start_lat: float, start_lon: float, end_lat: float, end_lon: f
 
 @app.get("/api/health")
 def health():
-    """서버 상태와 API 키 설정 여부를 확인합니다."""
+    """프로세스 상태, 키 설정 여부, 이 프로세스가 마지막으로 관측한 외부 연동 상태를 반환합니다."""
     return {
-        "apiKeyConfigured": bool(API_KEY),
-        "tdataUrl": FUSION_URL,
+        "status": "ok",
+        "checkedAt": datetime.now(timezone.utc).isoformat(),
+        "apiKeysConfigured": {
+            "tdata": bool(API_KEY),
+            "kakaoRest": bool(KAKAO_REST_API_KEY),
+        },
+        "integrations": {
+            "tdata": integration_health("tdata", bool(API_KEY)),
+            "kakaoWalk": integration_health("kakao_walk", bool(KAKAO_REST_API_KEY)),
+            "kakaoPlaces": integration_health("kakao_places", bool(KAKAO_REST_API_KEY)),
+            "kakaoTransit": integration_health("kakao_transit", bool(KAKAO_REST_API_KEY)),
+        },
+        "diagnosticScope": "외부 상태는 현재 프로세스가 마지막으로 수행한 요청 결과이며, probe 호출이나 재시작 전 기록 보존은 하지 않습니다.",
     }
 
 

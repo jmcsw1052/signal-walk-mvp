@@ -4,29 +4,13 @@ import { createRoot } from "react-dom/client";
 import "./style.css";
 
 
-import "leaflet/dist/leaflet.css";
-
-import L from "leaflet";
-window.L = L;
-import "leaflet-routing-machine";
-import "leaflet-routing-machine/dist/leaflet-routing-machine.css";
-
-import {
-  MapContainer,
-  TileLayer,
-  Marker,
-  Circle,
-  Popup,
-  Polyline,
-  useMapEvents,
-  useMap,
-} from "react-leaflet";
 import { useEffect } from "react";
 
 // 개발 중에는 로컬 백엔드를 호출하고, 배포 시에는 같은 도메인의 API를 호출합니다.
 const API_BASE = import.meta.env.VITE_API_BASE_URL ??
   (import.meta.env.DEV ? "http://127.0.0.1:8001" : "");
 const KAKAO_MAP_KEY = import.meta.env.VITE_KAKAO_MAP_KEY;
+const LeafletMapView = React.lazy(() => import("./LeafletMapView.jsx"));
 
 const labels = {
   north: "서쪽 횡단보도",
@@ -110,62 +94,6 @@ function getStatusLabel(status) {
 
   return status;
 }
-
-function MapClickHandler({ onMapClick }) {
-  useMapEvents({
-    click(event) {
-      onMapClick(event.latlng);
-    },
-  });
-
-  return null;
-}
-
-function MapFocus({ point }) {
-  const map = useMap();
-  useEffect(() => {
-    if (point) map.flyTo(point, Math.max(map.getZoom(), 16), { duration: 0.7 });
-  }, [map, point]);
-  return null;
-}
-
-function MapSignalsLoader({ onSignals, onDevices }) {
-  const map = useMap();
-  useEffect(() => {
-    let timer;
-    let active = true;
-    const load = () => {
-      clearTimeout(timer);
-      timer = setTimeout(async () => {
-        const centerPoint = map.getCenter();
-        const params = new URLSearchParams({
-          lat: String(centerPoint.lat), lon: String(centerPoint.lng), radius_m: "700", limit: "4",
-        });
-        try {
-          const response = await fetch(`${API_BASE}/api/map/signals?${params}`);
-          const data = await response.json().catch(() => ({}));
-          if (active && response.ok) onSignals(data.signals ?? []);
-          const deviceParams = new URLSearchParams(params);
-          deviceParams.set("limit", "300");
-          const deviceResponse = await fetch(`${API_BASE}/api/map/signal-devices?${deviceParams}`);
-          const deviceData = await deviceResponse.json().catch(() => ({}));
-          if (active && deviceResponse.ok) onDevices(deviceData.devices ?? []);
-        } catch {
-          if (active) { onSignals([]); onDevices([]); }
-        }
-      }, 400);
-    };
-    map.on("moveend", load);
-    load();
-    return () => {
-      active = false;
-      clearTimeout(timer);
-      map.off("moveend", load);
-    };
-  }, [map, onSignals, onDevices]);
-  return null;
-}
-
 
 let kakaoMapSdkPromise;
 
@@ -507,46 +435,14 @@ function SignalMap() {
           routePositions={routePositions} signalMarkers={signalMarkers} deviceMarkers={signalDevices}
           onMapClick={handleMapClick} onSignals={setMapSignals} onDevices={setSignalDevices}
           onLoadError={(message) => { setMapLoadError(message); setUseKakaoMap(false); }}
-        /> : <MapContainer center={center} zoom={15} style={{ height: "100%", width: "100%" }}>
-          <TileLayer
-            attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
-            url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
+        /> : <React.Suspense fallback={<div className="map-loading" role="status">기본 지도를 불러오고 있어요…</div>}>
+          <LeafletMapView
+            center={center} focusPoint={focusPoint} start={start} destination={destination}
+            currentLocation={currentLocation} routePositions={routePositions}
+            signalMarkers={signalMarkers} deviceMarkers={signalDevices}
+            onMapClick={handleMapClick} onSignals={setMapSignals} onDevices={setSignalDevices}
           />
-          <MapClickHandler onMapClick={handleMapClick} />
-          <MapFocus point={focusPoint} />
-          <MapSignalsLoader onSignals={setMapSignals} onDevices={setSignalDevices} />
-          {routePositions.length > 0 && <Polyline positions={routePositions} pathOptions={{ color: "#2563eb", weight: 6 }} />}
-          {start && !currentLocation && <Marker position={start}><Popup>출발지</Popup></Marker>}
-          {destination && <Marker position={destination}><Popup>목적지</Popup></Marker>}
-          {currentLocation && <>
-            <Circle center={[currentLocation.lat, currentLocation.lng]} radius={Math.max(10, currentLocation.accuracy || 25)} pathOptions={{ color: "#2563eb", fillColor: "#3b82f6", fillOpacity: 0.12, weight: 2 }} />
-            <Marker position={[currentLocation.lat, currentLocation.lng]}><Popup>현재 위치 (GPS)<br />정확도 약 {Math.round(currentLocation.accuracy)}m</Popup></Marker>
-          </>}
-          {signalDevices.map((device) => <Marker key={`${device.lat},${device.lon}`} position={[device.lat, device.lon]} icon={L.divIcon({ className: "signal-device-icon", html: "🚦", iconSize: [30, 30], iconAnchor: [15, 15] })}>
-            <Popup>
-              <strong>{device.intersectionNames || "잔여시간 표시 신호등"}</strong>
-              <br />잔여시간 표시 장치 {device.deviceCount}대
-              <br /><small>관리번호: {device.managementIds || "정보 없음"}</small>
-              <br /><small>{device.districts} {device.addresses}</small>
-              <br /><small>서울시 현황 자료 · 2026.02.19 기준</small>
-            </Popup>
-          </Marker>)}
-          {signalMarkers.map((signal) => <Marker key={signal.intersectionId} position={[signal.lat, signal.lon]}>
-            <Popup>
-              <strong>{signal.name || `교차로 ${signal.intersectionId}`}</strong>
-              <br /><small>마커는 실제 신호등 기둥이 아니라 교차로 중심점입니다.</small>
-              <div className="signal-popup-grid">
-                {Object.entries(signal.pedestrianSignals ?? {}).filter(([, value]) => value.status != null || value.remainingSeconds != null).map(([direction, value]) => <div key={direction}>
-                  <span>{labels[direction] ?? direction}</span>
-                  <b>{value.status === "protected-Movement-Allowed" || value.status === "permissive-Movement-Allowed" ? "보행 가능" : value.status === "stop-And-Remain" ? "대기" : "상태 미수신"}</b>
-                  <span>{value.remainingSeconds != null ? `${formatDuration(value.remainingSeconds)} 남음` : "잔여시간 없음"}</span>
-                </div>)}
-              </div>
-              {Object.values(signal.pedestrianSignals ?? {}).every((value) => value.status == null && value.remainingSeconds == null) && <small>현재 수신 중인 보행신호가 없습니다.</small>}
-              {signal.estimateSource === "fallback" && <small>현재 신호정보를 받지 못했습니다.</small>}
-            </Popup>
-          </Marker>)}
-        </MapContainer>}
+        </React.Suspense>}
       </div>
       <div className="location-control">
         <button type="button" className="locate-button" onClick={locateMe} disabled={locationLoading} aria-label="현재 위치를 출발지로 설정">
@@ -638,11 +534,12 @@ function SignalMap() {
         <div className="route-stats">
           <span>거리 <b>{chosen.distanceMeters.toLocaleString()}m</b></span>
           <span>걷는 시간 <b>{formatDuration(chosen.walkingSeconds)}</b></span>
-          <span>신호 대기 <b>{chosen.signals?.length ? formatDuration(chosen.signalWaitSeconds) : "미계산"}</b></span>
+          <span>신호 대기 <b>{!chosen.signals?.length ? "미계산" : chosen.selectionBasis === "walking_time_no_live_signal" ? "미확인" : formatDuration(chosen.signalWaitSeconds)}</b></span>
           <span>총 예상 <b>{!chosen.signals?.length || chosen.selectionBasis === "walking_time_no_live_signal" ? "신호 미포함" : formatDuration(chosen.estimatedTotalSeconds)}</b></span>
         </div>
         <strong className={`signal-confidence ${chosen.signalEstimateConfidence || "none"}`}>{chosen.signalEstimateLabel || "신호 추정 상태를 확인할 수 없습니다."}</strong>
         <small>{routeResult.estimateNotice}</small>
+        {routeResult.candidateFailures?.length > 0 && <p className="route-warning">일부 도보 경로 후보를 불러오지 못해 가능한 경로만 비교했습니다.</p>}
         {mode === "time" && <SignalBuddy signal={chosen.signals?.[0]} walkingSpeed={walkingSpeed} />}
         <details className="signal-estimate-details">
           <summary>신호 대기 계산 내역 ({chosen.signals?.length ?? 0}개 교차로 · 실시간 {chosen.liveSignalCount ?? 0}개)</summary>
@@ -683,137 +580,6 @@ function SignalMap() {
     </section>
   );
 }
-
-/*
-function RoutingControl({ start, destination }) {
-  const map = useMap();
-
-  useEffect(() => {
-    if (!start || !destination) return;
-
-    const routingControl = L.Routing.control({
-      router: L.Routing.osrmv1({
-        serviceUrl:
-          "https://routing.openstreetmap.de/routed-foot/route/v1",
-      }),
-      waypoints: [
-        L.latLng(start[0], start[1]),
-        L.latLng(destination[0], destination[1]),
-      ],
-      routeWhileDragging: false,
-      show: true,
-      addWaypoints: false,
-      fitSelectedRoutes: true,
-      lineOptions: {
-        styles: [{ color: "#2563eb", weight: 6 }],
-      },
-      createMarker: () => null,
-    }).addTo(map);
-
-    routingControl.on("routesfound", function (event) {
-      const route = event.routes[0];
-      const seconds = route.summary.totalTime;
-      const distance = Math.round(route.summary.totalDistance);
-      const walkingMinutes = Math.round(seconds / 60);
-
-      console.log("보행 시간:", walkingMinutes, "분");
-      console.log("경로 거리:", distance, "미터");
-      console.log("신호 대기시간: 아직 계산 전");
-    });
-
-    return () => {
-      map.removeControl(routingControl);
-    };
-  }, [map, start, destination]);
-
-  return null;
-}
-
-
-
-function LegacySignalMap() {
-  const center = [37.5665, 126.9780];
-
-  const [start, setStart] = useState(null);
-  const [destination, setDestination] = useState(null);
-  const [selecting, setSelecting] = useState("start");
-
-  function handleMapClick(latlng) {
-    const point = [latlng.lat, latlng.lng];
-
-    if (selecting === "start") {
-      setStart(point);
-      setSelecting("destination");
-    } else {
-      setDestination(point);
-      setSelecting("start");
-    }
-  }
-
-  return (
-    <section className="card map-card">
-      <h2>보행 경로 지도</h2>
-
-      <p className="muted">
-        {selecting === "start"
-          ? "지도를 클릭해 출발지를 선택하세요."
-          : "지도를 클릭해 목적지를 선택하세요."}
-      </p>
-
-      <MapContainer
-        center={center}
-        zoom={15}
-        style={{ height: "400px", width: "100%" }}
-      >
-        <TileLayer
-          attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
-          url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
-        />
-
-        <MapClickHandler onMapClick={handleMapClick} />
-        <RoutingControl start={start} destination={destination} /> 
-
-        {start && (
-          <Marker position={start}>
-            <Popup>출발지</Popup>
-          </Marker>
-        )}
-
-        {destination && (
-          <Marker position={destination}>
-            <Popup>목적지</Popup>
-          </Marker>
-        )}
-      </MapContainer>
-
-      <div className="route-selection">
-        <p>
-          출발지: {start
-            ? `${start[0].toFixed(5)}, ${start[1].toFixed(5)}`
-            : "선택되지 않음"}
-        </p>
-
-        <p>
-          목적지: {destination
-            ? `${destination[0].toFixed(5)}, ${destination[1].toFixed(5)}`
-            : "선택되지 않음"}
-        </p>
-
-        <button
-          onClick={() => {
-            setStart(null);
-            setDestination(null);
-            setSelecting("start");
-          }}
-        >
-          위치 다시 선택
-        </button>
-      </div>
-    </section>
-  );
-}
-*/
-
 
 function App() {
   return (

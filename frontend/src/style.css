@@ -1398,3 +1398,6 @@ a:focus-visible {
 .signal-confidence.very_low,
 .signal-confidence.none { color: #9a452c; }
 .signal-confidence-note { display: block; margin-top: 4px; color: #7b899c; font-size: 10px; line-height: 1.45; }
+
+.map-loading { position:absolute; inset:0; display:grid; place-items:center; background:#f1f5f9; color:#53637b; font-size:13px; }
+.route-warning { margin:10px 0; padding:9px 11px; border-radius:10px; background:#fff8e7; color:#805d14; font-size:12px; }
