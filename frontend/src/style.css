@@ -1266,7 +1266,7 @@ a:focus-visible {
     bottom: auto;
     left: 8px;
     width: auto;
-    max-height: min(62svh, 610px);
+    max-height: min(58svh, 580px);
     padding: 15px 15px 14px;
     border-radius: 19px;
     box-shadow: 0 12px 36px rgba(31, 47, 76, 0.19);
@@ -1401,3 +1401,78 @@ a:focus-visible {
 
 .map-loading { position:absolute; inset:0; display:grid; place-items:center; background:#f1f5f9; color:#53637b; font-size:13px; }
 .route-warning { margin:10px 0; padding:9px 11px; border-radius:10px; background:#fff8e7; color:#805d14; font-size:12px; }
+
+.map-preview-controls {
+  position: absolute;
+  z-index: 470;
+  right: 18px;
+  bottom: 102px;
+  width: min(340px, calc(100vw - 28px));
+  padding: 12px;
+  border: 1px solid rgba(220, 230, 242, 0.95);
+  border-radius: 15px;
+  background: rgba(255, 255, 255, 0.97);
+  box-shadow: 0 8px 24px rgba(31, 47, 76, 0.16);
+  backdrop-filter: blur(12px);
+}
+.preview-control-heading,
+.preview-control-row,
+.preview-control-row > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.preview-control-heading b { color: #23334c; font-size: 12px; }
+.preview-control-heading span,
+.preview-control-row > span { color: #526179; font-size: 10px; }
+.map-preview-controls progress {
+  display: block;
+  width: 100%;
+  height: 6px;
+  margin: 9px 0;
+  overflow: hidden;
+  border: 0;
+  border-radius: 99px;
+  background: #e8eef6;
+  accent-color: #2468e8;
+}
+.map-preview-controls progress::-webkit-progress-bar { border-radius: 99px; background: #e8eef6; }
+.map-preview-controls progress::-webkit-progress-value { border-radius: 99px; background: #2468e8; }
+.map-preview-controls progress::-moz-progress-bar { border-radius: 99px; background: #2468e8; }
+.preview-control-row button {
+  min-height: 32px;
+  padding: 0 10px;
+  border: 1px solid #dce5f1;
+  border-radius: 9px;
+  background: #fff;
+  color: #31547f;
+  font-size: 10px;
+  font-weight: 750;
+}
+.preview-control-row button:first-child { border-color: #2468e8; background: #2468e8; color: #fff; }
+.preview-control-row button:disabled { cursor: not-allowed; opacity: 0.55; }
+.map-preview-controls > small { display: block; margin-top: 7px; color: #7c899b; font-size: 9px; line-height: 1.45; }
+.route-preview-icon { border: 0 !important; background: transparent !important; }
+.route-preview-character {
+  display: grid;
+  width: 30px;
+  height: 30px;
+  place-items: center;
+  transform: translate(11px, -11px);
+  border: 2px solid #2468e8;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.98);
+  box-shadow: 0 2px 8px rgba(31, 47, 76, 0.25);
+  font-size: 17px;
+  line-height: 1;
+}
+@media (max-width: 700px) {
+  .map-preview-controls {
+    right: 10px;
+    bottom: 102px;
+    width: min(320px, calc(100vw - 20px));
+    padding: 10px;
+  }
+  .preview-control-row button { min-height: 36px; }
+}

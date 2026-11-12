@@ -127,3 +127,14 @@ uvicorn main:app --reload --port 8001
 cd "C:\Users\jmcsw\OneDrive\문서\ChatGPT\지도만들기\signal-walk-mvp\signal-walk\frontend"
 npm run dev -- --host 127.0.0.1
 ```
+
+
+## Google 검색 등록
+
+페이지에 한국어 제목·설명, canonical 주소, Open Graph, WebApplication 구조화 데이터와 크롤링용 sitemap/robots.txt를 제공합니다. Google 검색 노출을 요청하려면 배포 후 다음을 진행하세요.
+
+1. Google Search Console에서 URL 접두어 속성 `https://signal-walk.onrender.com/`을 추가합니다.
+2. Search Console이 안내하는 소유권 확인 방법(HTML 파일 또는 메타태그)을 적용합니다. 계정별 확인 값은 저장소에 미리 넣지 않았습니다.
+3. 사이트맵 `https://signal-walk.onrender.com/sitemap.xml`을 제출하고 URL 검사에서 홈페이지 색인 생성을 요청합니다.
+
+등록은 크롤링과 색인 요청을 위한 준비이며, Google의 노출·색인 시점이나 검색 순위를 보장하지 않습니다. Search Console의 URL 검사 및 사이트맵 보고서에서 처리 상태를 확인하세요.

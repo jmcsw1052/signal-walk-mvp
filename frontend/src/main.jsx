@@ -1,5 +1,5 @@
 
-import React, { useState } from "react";
+import React, { useMemo, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "./style.css";
 
@@ -11,6 +11,8 @@ const API_BASE = import.meta.env.VITE_API_BASE_URL ??
   (import.meta.env.DEV ? "http://127.0.0.1:8001" : "");
 const KAKAO_MAP_KEY = import.meta.env.VITE_KAKAO_MAP_KEY;
 const LeafletMapView = React.lazy(() => import("./LeafletMapView.jsx"));
+const RoutePreviewController = React.lazy(() => import("./RoutePreviewController.jsx"));
+import { buildRouteMetrics, kakaoCoordinatesToLatLon, routePreviewDuration } from "./routePreview.js";
 
 const labels = {
   north: "서쪽 횡단보도",
@@ -127,10 +129,11 @@ function escapeHtml(value) {
   })[char]);
 }
 
-function KakaoMapView({ center, focusPoint, start, destination, currentLocation, routePositions, signalMarkers, deviceMarkers, onMapClick, onSignals, onDevices, onLoadError }) {
+function KakaoMapView({ center, focusPoint, start, destination, currentLocation, routePositions, signalMarkers, deviceMarkers, previewEnabled, previewStart, previewKey, onMapClick, onSignals, onDevices, onLoadError }) {
   const containerRef = React.useRef(null);
   const mapRef = React.useRef(null);
   const overlaysRef = React.useRef([]);
+  const previewOverlayRef = React.useRef(null);
   const deviceInfoWindowsRef = React.useRef([]);
   const callbacksRef = React.useRef({ onMapClick, onSignals, onDevices, onLoadError });
   const [loaded, setLoaded] = useState(false);
@@ -262,6 +265,41 @@ function KakaoMapView({ center, focusPoint, start, destination, currentLocation,
       deviceInfoWindowsRef.current.forEach((info) => info.close());
     };
   }, [loaded, start, destination, currentLocation, routePositions, signalMarkers, deviceMarkers]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!loaded || !map || !previewEnabled || !previewStart) {
+      previewOverlayRef.current?.setMap(null);
+      previewOverlayRef.current = null;
+      return undefined;
+    }
+    const kakao = window.kakao;
+    const overlay = new kakao.maps.CustomOverlay({
+      position: new kakao.maps.LatLng(previewStart[0], previewStart[1]),
+      content: '<div class="route-preview-character" role="img" aria-label="선택 경로를 따라 이동하는 미리보기 캐릭터">🚶</div>',
+      xAnchor: 0.5,
+      yAnchor: 0.5,
+      zIndex: 10,
+      clickable: false,
+    });
+    overlay.setMap(map);
+    previewOverlayRef.current = overlay;
+    const updatePosition = (event) => {
+      const point = event.detail;
+      if (!Array.isArray(point) || point.length < 2) {
+        overlay.setMap(null);
+        return;
+      }
+      overlay.setPosition(new kakao.maps.LatLng(point[0], point[1]));
+      overlay.setMap(map);
+    };
+    window.addEventListener("signalwalk:route-preview-position", updatePosition);
+    return () => {
+      window.removeEventListener("signalwalk:route-preview-position", updatePosition);
+      overlay.setMap(null);
+      if (previewOverlayRef.current === overlay) previewOverlayRef.current = null;
+    };
+  }, [loaded, previewEnabled, previewStart, previewKey]);
 
   return <div className="kakao-map-shell">
     <div ref={containerRef} style={{ height: "100%", width: "100%" }} />
@@ -423,8 +461,18 @@ function SignalMap() {
 
   const chosen = travelMode === "transit" ? routeResult?.routes?.[transitRouteIndex] : routeResult?.selectedRoute;
   const routeCoordinates = chosen?.geometry?.coordinates ?? chosen?.geometry ?? [];
-  const routePositions = routeCoordinates.map(([lon, lat]) => [lat, lon]);
-  const signalMarkers = [...new Map([...mapSignals, ...(chosen?.signals ?? [])].map((signal) => [signal.intersectionId, signal])).values()];
+  const routePositions = useMemo(() => kakaoCoordinatesToLatLon(routeCoordinates), [routeCoordinates]);
+  const previewMetrics = useMemo(
+    () => travelMode === "walking" ? buildRouteMetrics(routePositions) : null,
+    [routePositions, travelMode],
+  );
+  const previewDuration = routePreviewDuration(previewMetrics, chosen?.walkingSeconds, walkingSpeed);
+  const previewKey = previewMetrics ? `${previewMetrics.signature}:${previewDuration}` : "";
+  const previewEnabled = Boolean(previewMetrics && travelMode === "walking");
+  const signalMarkers = useMemo(
+    () => [...new Map([...mapSignals, ...(chosen?.signals ?? [])].map((signal) => [signal.intersectionId, signal])).values()],
+    [mapSignals, chosen?.signals],
+  );
 
   return (
     <section className="map-card">
@@ -433,6 +481,7 @@ function SignalMap() {
         {useKakaoMap ? <KakaoMapView
           center={center} focusPoint={focusPoint} start={start} destination={destination} currentLocation={currentLocation}
           routePositions={routePositions} signalMarkers={signalMarkers} deviceMarkers={signalDevices}
+          previewEnabled={previewEnabled} previewStart={previewMetrics?.points[0] ?? null} previewKey={previewKey}
           onMapClick={handleMapClick} onSignals={setMapSignals} onDevices={setSignalDevices}
           onLoadError={(message) => { setMapLoadError(message); setUseKakaoMap(false); }}
         /> : <React.Suspense fallback={<div className="map-loading" role="status">기본 지도를 불러오고 있어요…</div>}>
@@ -440,6 +489,7 @@ function SignalMap() {
             center={center} focusPoint={focusPoint} start={start} destination={destination}
             currentLocation={currentLocation} routePositions={routePositions}
             signalMarkers={signalMarkers} deviceMarkers={signalDevices}
+            previewEnabled={previewEnabled} previewStart={previewMetrics?.points[0] ?? null} previewKey={previewKey}
             onMapClick={handleMapClick} onSignals={setMapSignals} onDevices={setSignalDevices}
           />
         </React.Suspense>}
@@ -450,6 +500,14 @@ function SignalMap() {
         </button>
         {locationMessage && <div className="location-message" role="status">{locationMessage}</div>}
       </div>
+      {previewEnabled && <React.Suspense fallback={null}>
+        <RoutePreviewController
+          key={previewKey}
+          metrics={previewMetrics}
+          durationSeconds={previewDuration}
+          previewKey={previewKey}
+        />
+      </React.Suspense>}
       <aside className={`route-panel ${panelCollapsed ? "is-collapsed" : ""}`}>
         <button
           type="button"

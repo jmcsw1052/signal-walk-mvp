@@ -3,10 +3,41 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Signal Walk</title>
+    <meta name="theme-color" content="#e8eef5" />
+    <title>서울 보행 신호등 정보와 도보 경로 미리보기 | Signal Walk</title>
+    <meta name="description" content="서울 도보 경로를 지도에서 확인하고 보행 신호등 정보를 참고해 보세요. 선택한 도보 경로를 캐릭터 애니메이션으로 미리 볼 수 있습니다." />
+    <meta name="robots" content="index, follow, max-image-preview:large" />
+    <link rel="canonical" href="https://signal-walk.onrender.com/" />
+    <meta property="og:type" content="website" />
+    <meta property="og:locale" content="ko_KR" />
+    <meta property="og:site_name" content="Signal Walk" />
+    <meta property="og:title" content="Signal Walk — 신호 정보를 참고하는 서울 도보 경로" />
+    <meta property="og:description" content="도보 경로와 보행 신호등 정보를 지도에서 확인하고, 경로 미리보기 애니메이션을 이용해 보세요." />
+    <meta property="og:url" content="https://signal-walk.onrender.com/" />
+    <meta name="twitter:card" content="summary" />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "WebApplication",
+        "name": "Signal Walk",
+        "url": "https://signal-walk.onrender.com/",
+        "inLanguage": "ko-KR",
+        "applicationCategory": "TravelApplication",
+        "operatingSystem": "Any",
+        "description": "서울 도보 경로와 보행 신호등 참고 정보를 지도에서 확인하고 경로를 미리 볼 수 있는 웹 애플리케이션."
+      }
+    </script>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <main>
+        <h1>Signal Walk — 서울 도보 경로와 보행 신호 정보</h1>
+        <p>서울의 도보 경로와 보행 신호등 참고 정보를 지도에서 확인할 수 있습니다.</p>
+        <p>경로 미리보기 애니메이션은 선택한 경로를 시각적으로 재생합니다. 실제 위치를 추적하거나 신호 대기 시간을 보장하지 않습니다.</p>
+        <p>지도와 경로 검색을 불러오는 중입니다.</p>
+      </main>
+    </div>
+    <noscript>Signal Walk의 지도와 경로 기능을 사용하려면 JavaScript를 켜 주세요.</noscript>
     <script type="module" src="/src/main.jsx"></script>
   </body>
 </html>

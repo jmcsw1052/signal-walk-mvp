@@ -1,7 +1,8 @@
-import React, { useEffect } from "react";
+import React, { useEffect, useRef } from "react";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 import { Circle, MapContainer, Marker, Polyline, Popup, TileLayer, useMap, useMapEvents } from "react-leaflet";
+import { ROUTE_PREVIEW_EVENT } from "./routePreview.js";
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL ??
   (import.meta.env.DEV ? "http://127.0.0.1:8001" : "");
@@ -58,9 +59,37 @@ function MapSignalsLoader({ onSignals, onDevices }) {
   }, [map, onSignals, onDevices]);
   return null;
 }
+function RoutePreviewMarker({ enabled, startPoint, previewKey }) {
+  const markerRef = useRef(null);
+  useEffect(() => {
+    if (!enabled) return undefined;
+    const updatePosition = (event) => {
+      const point = event.detail;
+      if (!Array.isArray(point) || point.length < 2) return;
+      markerRef.current?.setLatLng(point);
+    };
+    window.addEventListener(ROUTE_PREVIEW_EVENT, updatePosition);
+    return () => window.removeEventListener(ROUTE_PREVIEW_EVENT, updatePosition);
+  }, [enabled, previewKey]);
+  if (!enabled || !startPoint) return null;
+  return <Marker
+    ref={markerRef}
+    position={startPoint}
+    icon={L.divIcon({
+      className: "route-preview-icon",
+      html: '<span class="route-preview-character" role="img" aria-label="선택 경로를 따라 이동하는 미리보기 캐릭터">🚶</span>',
+      iconSize: [30, 30],
+      iconAnchor: [15, 15],
+    })}
+    interactive={false}
+    zIndexOffset={-40}
+  />;
+}
+
 export default function LeafletMapView({
   center, focusPoint, start, destination, currentLocation, routePositions,
-  signalMarkers, deviceMarkers, onMapClick, onSignals, onDevices,
+  signalMarkers, deviceMarkers, previewEnabled, previewStart, previewKey,
+  onMapClick, onSignals, onDevices,
 }) {
   return <MapContainer center={center} zoom={15} style={{ height: "100%", width: "100%" }}>
     <TileLayer
@@ -71,6 +100,7 @@ export default function LeafletMapView({
     <MapFocus point={focusPoint} />
     <MapSignalsLoader onSignals={onSignals} onDevices={onDevices} />
     {routePositions.length > 0 && <Polyline positions={routePositions} pathOptions={{ color: "#2563eb", weight: 6 }} />}
+    <RoutePreviewMarker enabled={previewEnabled} startPoint={previewStart} previewKey={previewKey} />
     {start && !currentLocation && <Marker position={start}><Popup>출발지</Popup></Marker>}
     {destination && <Marker position={destination}><Popup>도착지</Popup></Marker>}
     {currentLocation && <>
