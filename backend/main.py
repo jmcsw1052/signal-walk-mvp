@@ -130,7 +130,7 @@ shadow_comparison_stats = {}
 # The national map changes rarely; live signal snapshots refresh more often.
 NATIONAL_MAP_CACHE_TTL_SECONDS = 6 * 60 * 60
 NATIONAL_SIGNAL_CACHE_TTL_SECONDS = 180
-NATIONAL_DATA_MAX_PAGES = 20
+NATIONAL_DATA_MAX_PAGES = 10
 national_map_lock = threading.Lock()
 national_signal_lock = threading.Lock()
 national_map_cache = {"timestamp": 0.0, "records": None}
