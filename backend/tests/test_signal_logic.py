@@ -10,7 +10,7 @@ class NationalSignalShadowTests(unittest.TestCase):
     def test_extracts_api_json_response_with_list_and_single_item_shapes(self):
         listed = {"response": {"body": {"items": {"item": [
             {"crsrdId": "1"}, {"crsrdId": "2"}
-        ]}}}
+        ]}}}}
         single = {"response": {"body": {"items": {"item": {"crsrdId": "3"}}}}}
         self.assertEqual(
             [item["crsrdId"] for item in service._nested_api_items(listed)],
