@@ -234,5 +234,20 @@ class NationalSignalShadowTests(unittest.TestCase):
         self.assertIn(("2600000000", "55"), snapshot["byIntersection"])
 
 
+    def test_national_signal_snapshot_skips_region_without_map_records(self):
+        empty_cache = {
+            "timestamp": 1.0,
+            "records": [{"intersectionId": "1", "regionCode": "1100000000"}],
+            "availableRegions": frozenset({"1100000000"}),
+        }
+        with patch.object(service, "KLID_SIGNAL_API_KEY", "test-service-key"), \
+             patch.object(service, "national_map_cache", empty_cache), \
+             patch.object(service.time, "monotonic", return_value=2.0), \
+             patch.object(service, "_fetch_national_pages") as fetch:
+            snapshot = service.load_national_signal_snapshot("2600000000")
+        self.assertIsNone(snapshot)
+        fetch.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
