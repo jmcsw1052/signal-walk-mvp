@@ -638,18 +638,20 @@ function SignalMap() {
         <div className="route-stats">
           <span>거리 <b>{chosen.distanceMeters.toLocaleString()}m</b></span>
           <span>걷는 시간 <b>{formatDuration(chosen.walkingSeconds)}</b></span>
-          <span>신호 대기 <b>{formatDuration(chosen.signalWaitSeconds)}</b></span>
-          <span>총 예상 <b>{formatDuration(chosen.estimatedTotalSeconds)}</b></span>
+          <span>신호 대기 <b>{chosen.signals?.length ? formatDuration(chosen.signalWaitSeconds) : "미계산"}</b></span>
+          <span>총 예상 <b>{!chosen.signals?.length || chosen.selectionBasis === "walking_time_no_live_signal" ? "신호 미포함" : formatDuration(chosen.estimatedTotalSeconds)}</b></span>
         </div>
+        <strong className={`signal-confidence ${chosen.signalEstimateConfidence || "none"}`}>{chosen.signalEstimateLabel || "신호 추정 상태를 확인할 수 없습니다."}</strong>
         <small>{routeResult.estimateNotice}</small>
         {mode === "time" && <SignalBuddy signal={chosen.signals?.[0]} walkingSpeed={walkingSpeed} />}
         <details className="signal-estimate-details">
           <summary>신호 대기 계산 내역 ({chosen.signals?.length ?? 0}개 교차로 · 실시간 {chosen.liveSignalCount ?? 0}개)</summary>
-          {(chosen.signals?.length ?? 0) === 0 ? <p>경로 35m 안에서 T-Data 교차로를 찾지 못해 신호 대기 0초로 계산했습니다.</p> : <ul>
+          {(chosen.signals?.length ?? 0) === 0 ? <p>경로 35m 안에 교차로 후보가 없어 신호 대기 시간을 계산할 수 없습니다. 이 경로는 걷는 시간만으로 비교했습니다.</p> : <ul>
             {chosen.signals.map((signal) => {
               return <li key={signal.intersectionId}>
                 <b>{signal.name || `교차로 ${signal.intersectionId}`}</b>
                 <span>도착 후 {formatDuration(signal.estimatedWaitSeconds)}</span>
+                <small className="signal-confidence-note">{signal.estimateLabel} · 경로에서 약 {Math.round(signal.routeDistanceMeters ?? 0)}m</small>
                 {signal.estimateSource === "live"
                   ? <small>도착까지 {formatDuration(signal.arrivalSeconds)} · {signal.forecastMessage} · 예시 방향: {signal.forecastDirection ? labels[signal.forecastDirection] : "확인 불가"} (실제 횡단 방향은 미확인)</small>
                   : <small>실시간 보행신호 잔여값 미수신 · 교차로당 30초 임시값</small>}

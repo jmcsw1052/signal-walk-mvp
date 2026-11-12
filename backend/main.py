@@ -61,6 +61,8 @@ route_signal_cache = {}
 # 통합 API가 실시간 현시를 주므로 교차로 직접 조회도 짧게 캐시합니다.
 CACHE_TTL = 15
 ROUTE_SIGNAL_CACHE_TTL = 15
+LIVE_SIGNAL_FRESHNESS_SECONDS = 30
+ROUTE_SIGNAL_MATCH_RADIUS_M = 35
 FALLBACK_SIGNAL_WAIT_SECONDS = 30
 GREEN_SIGNAL_STATUSES = {
     "permissive-Movement-Allowed",
@@ -574,6 +576,43 @@ def map_signal_devices(lat: float, lon: float, radius_m: float = 700, limit: int
     }
 
 
+def find_route_signal_crossings(intersections, path_points, max_distance_m=ROUTE_SIGNAL_MATCH_RADIUS_M):
+    """경로 주변 교차로 후보를 진행 순서대로 반환합니다. 실제 횡단점/방향 연결은 하지 않습니다."""
+    matches = []
+    for crossing in intersections:
+        nearest, progress = point_to_route_metrics(crossing["lat"], crossing["lon"], path_points)
+        if nearest <= max_distance_m:
+            matches.append({
+                **crossing,
+                "routeProgressMeters": round(progress),
+                "routeDistanceMeters": round(nearest, 1),
+            })
+    return sorted(matches, key=lambda item: item["routeProgressMeters"])
+
+
+def classify_signal_estimate(source, sample_age_seconds):
+    """가시화용 신뢰도 구분. 횡단 방향이 미연결이므로 live도 낮은 신뢰도입니다."""
+    age = max(0.0, float(sample_age_seconds or 0))
+    if source != "live":
+        return "very_low", "assumed_no_live_data", "매우 낮음 · 실시간 신호 미수신, 교차로당 30초 임시값"
+    if age > LIVE_SIGNAL_FRESHNESS_SECONDS:
+        return "very_low", "stale_live_data", f"매우 낮음 · 신호값이 {round(age)}초 경과함"
+    return "low", "direction_unverified", "낮음 · 실시간 신호값이나 실제 횡단 방향 미확인"
+
+
+def select_route_candidate(candidates, mode):
+    """신호 비교가 불가능하면 0초를 최적값 취급하지 않고 걷는 시간만 비교합니다."""
+    if mode == "distance":
+        return min(candidates, key=lambda item: item["distanceMeters"]), "shortest_distance"
+    live_candidates = [
+        item for item in candidates
+        if item.get("signals") and item.get("liveSignalCount", 0) > 0
+    ]
+    if live_candidates:
+        return min(live_candidates, key=lambda item: item["estimatedTotalSeconds"]), "low_confidence_live_signal"
+    return min(candidates, key=lambda item: item["walkingSeconds"]), "walking_time_no_live_signal"
+
+
 @app.get("/api/route")
 def pedestrian_route(start_lat: float, start_lon: float, end_lat: float, end_lon: float, mode: str = "time", walking_speed_mps: float = 1.2):
     """카카오 도보 경로 후보에 T-Data 보행신호 대기 추정치를 더해 반환합니다."""
@@ -640,27 +679,27 @@ def pedestrian_route(start_lat: float, start_lon: float, end_lat: float, end_lon
         route_signatures.add(signature)
         properties = route.get("properties", {})
         path_points = [(point[1], point[0]) for point in coords if len(point) >= 2]
-        route_signals = []
-        if all_intersections and path_points:
-            for crossing in all_intersections:
-                nearest, progress = point_to_route_metrics(crossing["lat"], crossing["lon"], path_points)
-                if nearest <= 35:
-                    route_signals.append(({**crossing, "routeProgressMeters": round(progress)}, progress))
-        route_signals.sort(key=lambda item: item[1])
+        route_signals = find_route_signal_crossings(all_intersections, path_points)
         live_signals = []
         estimated_wait = 0.0
         live_count = 0
-        for crossing, progress in route_signals:
+        for crossing in route_signals:
+            progress = crossing["routeProgressMeters"]
             source, directions, observed_at = get_route_signal_estimate(crossing)
+            sample_age = max(0.0, time.time() - observed_at)
             eta_seconds = progress / walking_speed_mps
             wait, direction, status, remaining, message = predict_signal_wait(
-                directions, eta_seconds, max(0.0, time.time() - observed_at)
+                directions, eta_seconds, sample_age
             )
+            confidence, estimate_status, confidence_label = classify_signal_estimate(source, sample_age)
             estimated_wait += wait
             live_count += source == "live"
             live_signals.append({
                 **crossing, "arrivalSeconds": round(eta_seconds),
                 "estimatedWaitSeconds": round(wait, 1), "estimateSource": source,
+                "sampleAgeSeconds": round(sample_age, 1),
+                "estimateConfidence": confidence, "estimateStatus": estimate_status,
+                "estimateLabel": confidence_label,
                 "observedAt": observed_at, "forecastDirection": direction,
                 "forecastStatus": status, "forecastRemainingSeconds": remaining,
                 "greenMatchSpeedMps": round(progress / max(remaining - 2, 1), 2)
@@ -682,20 +721,39 @@ def pedestrian_route(start_lat: float, start_lon: float, end_lat: float, end_lon
             "signals": live_signals,
             "geometry": {"type": "LineString", "coordinates": coords},
             "liveSignalCount": live_count,
+            "signalEstimateStatus": (
+                "no_matched_crossings" if not route_signals
+                else "direction_unverified" if live_count
+                else "assumed_no_live_data"
+            ),
+            "signalEstimateConfidence": (
+                "none" if not route_signals
+                else "low" if live_count
+                else "very_low"
+            ),
+            "signalEstimateLabel": (
+                "확인 불가 · 경로 35m 안에 교차로 후보가 없음" if not route_signals
+                else "낮음 · 실제 횡단 방향 미확인" if live_count
+                else "매우 낮음 · 실시간 신호 미수신, 30초 임시값 사용"
+            ),
         })
 
     if not candidates:
         raise HTTPException(status_code=404, detail="카카오에서 선택한 두 위치 사이의 도보 경로를 찾지 못했습니다.")
 
-    key = "distanceMeters" if mode == "distance" else "estimatedTotalSeconds"
-    selected = min(candidates, key=lambda candidate: candidate[key])
+    selected, selection_basis = select_route_candidate(candidates, mode)
+    selected = {**selected, "selectionBasis": selection_basis}
     selected_mode = "distance" if mode == "distance" else "estimatedTotalTime"
     return {
         "success": True,
         "mode": selected_mode,
         "selectedRoute": selected,
         "candidates": candidates,
-        "estimateNotice": f"출발 시 지금 걷기 시작한다고 가정하고 선택 속도 {walking_speed_mps:.1f}m/s로 신호까지 걸리는 시간을 반영했습니다. T-Data 신호 상태·잔여시간은 도착 시점까지 외삽한 추정이며, 교차로 중심점에서 35m 이내 후보를 사용합니다. 실제 횡단 방향 연결과 다음 신호 주기는 제공되지 않아 30초 가정이 포함될 수 있습니다.",
+        "estimateNotice": f"경로 중심선 기준 {ROUTE_SIGNAL_MATCH_RADIUS_M}m 이내 교차로 후보와 선택 속도 {walking_speed_mps:.1f}m/s를 사용한 참고 추정입니다. 실제 보행 횡단 위치·방향 연결이나 신호 주기는 확인되지 않았으며, 관측 통행으로 보정되지 않았습니다.",
+        "signalEstimateStatus": selected["signalEstimateStatus"],
+        "signalEstimateConfidence": selected["signalEstimateConfidence"],
+        "signalEstimateLabel": selected["signalEstimateLabel"],
+        "selectionBasis": selection_basis,
         "signalDataAvailable": any(candidate["liveSignalCount"] > 0 for candidate in candidates),
         "routeProvider": "Kakao Walk",
     }

@@ -1387,3 +1387,14 @@ a:focus-visible {
   line-height: 1.5;
   box-shadow: 0 3px 12px rgba(31, 47, 76, 0.1);
 }
+
+.signal-confidence {
+  display: block;
+  margin: 10px 0 6px;
+  color: #77530a;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.signal-confidence.very_low,
+.signal-confidence.none { color: #9a452c; }
+.signal-confidence-note { display: block; margin-top: 4px; color: #7b899c; font-size: 10px; line-height: 1.45; }
